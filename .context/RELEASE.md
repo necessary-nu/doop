@@ -56,6 +56,14 @@ The CI build uses `bun run --bun build` to match the `oven/bun` Docker build sta
 where `node` commands run with Bun. Extension tests also build with both runtimes
 and run the Bun-built archive under Node, including its nested runtime dependencies.
 
+Integration packages (`.context/specs/integration-packages.md`): `docker-compose.yml` mounts `./integrations` at
+`/app/integrations` (`DOOP_INTEGRATIONS_DIR`). Each package is a prebuilt folder (`manifest.json`, `server.js`,
+`client.js`, `client.css`, `migrations/`) its author releases; the operator puts it there and restarts the app
+container, and removing one is deleting its folder and restarting (its tables stay). Nothing is rebuilt. Settings
+reach a package as `DOOP_INTEGRATION_<ID>_*` variables. Packages are trusted code with the server's and the editor
+page's access: run only ones you would run as part of Doop. The Integrations page lists what is installed and why
+anything did not load, and the server logs `[integrations] <id> not loaded: <reason>`.
+
 ## Desktop app (Tauri: macOS DMG + Windows NSIS installer + Linux AppImage/.deb/.rpm)
 
 Driven by `.github/workflows/desktop-release.yml`; every desktop job shares the toolchain setup
@@ -255,6 +263,28 @@ at `https://cursor.com/marketplace/publish`. Cursor must approve the plugin befo
 the public marketplace. No workflow submits or publishes it automatically. Bump the version
 in `cursor-plugin/.cursor-plugin/plugin.json` for plugin updates; full setup and reviewer steps
 live in `cursor-plugin/README.md`.
+
+## Integration API types (npm)
+
+The types integration packages are built against are the npm package `@doop-design/integration-api`, published by
+`.github/workflows/publish-integration-api.yml`. `bun run pack:integration-api` (`scripts/pack-integration-api.mjs`)
+writes it to `integration-api/dist`: declarations only (`index.d.ts` the client API, `server.d.ts` the server API
+with `ServerExtension` and `IntegrationFactory`, `manifest.d.ts`, and under `types/` the Doop declarations those
+reach), `manifest.schema.json` (from the manifest's zod schema), the manifest `integration-api/package.json` with
+the dependencies the pack works out, `integration-api/README.md` and the `LICENSE`.
+
+Its version is in `integration-api/package.json`, and its major version is the newest `apiVersion` the server
+supports (`SUPPORTED_API_VERSIONS` in `shared/integrationManifest.ts`); the pack refuses any other. A change that
+bumps `apiVersion` bumps the major, an addition to the APIs the minor, a fix to the types the patch.
+
+To release: bump `version` in `integration-api/package.json`, merge, deploy the server if the APIs changed, then
+push the tag `integration-api-v<version>`. The workflow packs (the pack type-checks what it writes), checks the tag
+matches, type-checks a sample package against the types (`tests/integrationApiPack.test.ts`) and publishes. A
+manual run packs and uploads the package as an artifact without publishing. Publishing uses npm trusted publishing
+as the CLI does (see doop CLI (npm) above: `repository.url`, a GitHub-hosted runner, npm 11.5.1 or newer), with the
+same one-time steps by hand: the first publish (`bun run pack:integration-api`, then
+`npm publish ./integration-api/dist --access public`), then the package's Trusted publishing settings naming
+`doop-design`, this repository and `publish-integration-api.yml`.
 
 ## Other workflows
 
