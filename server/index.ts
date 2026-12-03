@@ -46,8 +46,6 @@ import { mailSentTo } from './mailer.ts'
 import { emailChangeAvailable } from './emailChange.ts'
 import { geminiCloudWorkerFor } from './geminiCloudRuns.ts'
 import http from 'node:http'
-import { createHash } from 'node:crypto'
-import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import express from 'express'
 import { emptyBodyByDefault, routeErrorAnswer } from './http.ts'
@@ -92,8 +90,12 @@ import { adminRouter } from './admin.ts'
 import { communityRouter, parseListing, publishableFrames } from './community.ts'
 import { automationsRouter, startScheduler } from './automations.ts'
 import { startMcpTokenPrune } from './mcpTokens.ts'
-import { integrationsRouter, relayDesktopCallback } from './integrations.ts'
-import { extensions } from './extensions.ts'
+import { integrationsRouter, mountIntegrationRoutes, relayDesktopCallback } from './integrations.ts'
+import { extensions, htmlFreeIntegrationRoute } from './extensions.ts'
+import { jsonCopy } from './integrationApi.ts'
+import { clientPackages, loadIntegrationPackages, servePackageFile } from './integrationLoader.ts'
+import { awaitedHook, guardedHook, withinHookBound } from './integrationHooks.ts'
+import { builtPage, pageBuildId, withAppBanner } from './pageHtml.ts'
 import * as workspaces from './workspaces.ts'
 import { uploadCap } from './entitlements.ts'
 import { startStallWatchdog } from './stallWatchdog.ts'
@@ -107,7 +109,8 @@ import { resealSecrets } from './secretBackfill.ts'
 import { encryptionConfigured } from './secretBox.ts'
 import * as authSchema from './db/auth-schema.ts'
 import * as persist from './db/persist.ts'
-import { handleMcpRequest } from './mcp.ts'
+import { doopMcpToolNames, handleMcpRequest } from './mcp.ts'
+import { RESIDENT_TOOL_NAMES } from './resident.ts'
 import { mountAgentApi } from './agentApi.ts'
 import { createImportedWebpageFrame } from './webpageImport.ts'
 import { refundUnlessDone } from './chargedWork.ts'
@@ -177,7 +180,8 @@ import type {
   WireFrame,
 } from '../shared/types.ts'
 import { carriesHtml, frameMeta, htmlLoaded } from './frameHtml.ts'
-import { composedFrame, composedHtml } from './frameCompose.ts'
+import { canvasComposedHtml, composeFramesThrough, composedFrame, composedHtml } from './frameCompose.ts'
+import { restyleThrough } from './integrationApi.ts'
 import { storesCompactly } from './frameRest.ts'
 import {
   forgetTokens,
@@ -194,23 +198,16 @@ import { COMPOSES_HEADER } from '../shared/frameCompose.ts'
 const PORT = env.PORT
 const HOST = env.HOST
 
-/* Identifies the client bundle this process serves. Hashing dist/index.html
-   works because Vite writes hashed asset names into it — any frontend change
-   changes the hash, while server-only deploys and plain restarts do not.
-   Clients compare it across reconnects to know their loaded bundle is stale. */
-const BUILD_ID = (() => {
-  try {
-    return createHash('sha1')
-      .update(readFileSync(path.join(process.cwd(), 'dist', 'index.html')))
-      .digest('hex')
-      .slice(0, 12)
-  } catch {
-    return 'dev'
-  }
-})()
-
 /* boot: connect the DB, hydrate memory, import pre-DB store.json once */
 await initDb()
+/* the integration packages join `extensions` here: their migrations need the database, and
+   everything below that reads `extensions` must see them (server/integrationLoader.ts) */
+await loadIntegrationPackages([...doopMcpToolNames(), ...RESIDENT_TOOL_NAMES])
+mountIntegrationRoutes()
+/* production: the page every HTML route answers, written once the packages it lists are loaded */
+const DIST = path.join(process.cwd(), 'dist')
+const appPage = env.isProduction ? builtPage(DIST, clientPackages()) : () => undefined
+const buildId = () => pageBuildId(appPage())
 await backgrounds.initBackgrounds()
 initAuth()
 await syncAdmins() // ADMIN_EMAILS -> user.role, for accounts that already exist
@@ -381,6 +378,8 @@ const GUEST_HIDDEN: ReadonlySet<ServerMessage['type']> = new Set([
   'guidelines',
   /* an agent's status line is its task's summary (setAgentStatus) */
   'status',
+  /* an integration package's room data is for the people it is about, as its `initData` is */
+  'integration',
 ] satisfies ServerMessage['type'][])
 
 /** A presence as a guest sees it: without the status line, which carries
@@ -485,17 +484,20 @@ function frameFor<F extends WireFrame>(
   return legacy.frame
 }
 
-/** The canvas's tokens or a component's stylesheet changed, which writes no frame:
- *  connections that cannot compose are sent each frame whose document it changed, as a
- *  `frame:updated`. Only frames the change can reach are composed, once each
- *  (server/legacyFrames.ts); one the change also rewrote has gone out already. */
-function restyleForLegacy(canvasId: string, change: SharedChange, actor: Actor) {
+/** The canvas's tokens or a component's stylesheet changed, or an integration restyled frames
+ *  (`doop.restyle`), which writes no frame: connections that cannot compose are sent each frame
+ *  whose document it changed, as a `frame:updated`. Only frames the change can reach are
+ *  composed, once each (server/legacyFrames.ts); one the change also rewrote has gone out already. */
+function restyleForLegacy(canvasId: string, change: SharedChange, actor?: Actor) {
   const legacy = room(canvasId).filter((c) => !c.composes)
   const canvas = legacy.length ? store.getCanvas(canvasId) : undefined
   if (!canvas) return
   const streaming = (frame: Frame) => actions.isFrameStreaming(frame.id)
-  for (const { frame, to } of restyledFrames(canvas, change, legacy, streaming))
-    for (const conn of to) send(conn.ws, { type: 'frame:updated', frame, actor })
+  for (const { frame, to } of restyledFrames(canvas, change, legacy, streaming)) {
+    /* an integration's restyle is nobody's edit: the design's last author stays its actor */
+    const by = actor ?? actions.resolveActor({ name: frame.updatedBy, kind: 'user' })
+    for (const conn of to) send(conn.ws, { type: 'frame:updated', frame, actor: by })
+  }
 }
 
 /** A frame on a page this browser has not loaded goes to it without its HTML
@@ -661,12 +663,22 @@ actions.wire(broadcast, agentTouch)
    importing it */
 wireCanvasWrites()
 /* asset_refs follow each frame as it renders, its components' stylesheets included */
-persist.viewAssetsThrough(composedHtml)
+persist.viewAssetsThrough(canvasComposedHtml)
 /* frames rest as references into their canvas's components (server/frameRest.ts) */
 persist.restFramesThrough((canvasId) => {
   const canvas = store.getCanvas(canvasId)
   return storesCompactly(canvas) ? (canvas?.components ?? []) : undefined
 })
+/* an integration's own rows about a canvas go with it */
+persist.deleteCanvasesThrough(() =>
+  extensions.map((extension) => (canvasId: string) => extension.onCanvasDeleted?.(canvasId)),
+)
+/* integrations compose into frames, keep their data beside the pages in memory, hear of frame
+   writes and restyle frames for the clients that cannot compose */
+composeFramesThrough(() => extensions)
+store.keepPageDataThrough(() => extensions)
+actions.tellFrameWritesTo(() => extensions)
+restyleThrough((canvasId, frameIds) => restyleForLegacy(canvasId, { frameIds }))
 /* after the room has been told: email for the people who were not in it */
 onCanvasEvent(commentNotifications.onCanvasEvent)
 onCanvasEvent(webhooks.onCanvasEvent)
@@ -1061,8 +1073,12 @@ app.post('/stripe/webhook', express.raw({ type: '*/*', limit: '1mb' }), (req, re
   })
 })
 
+/* an extension's routers, its worker and its connection status are each its own: one that throws
+   is logged and the server goes on without it (server/integrationHooks.ts) */
 for (const extension of extensions) {
-  if (extension.webhookRouter) app.use(`/webhooks/${extension.id}`, extension.webhookRouter())
+  if (!extension.webhookRouter) continue
+  const router = guardedHook(extension.id, 'webhookRouter', () => extension.webhookRouter!())
+  if (router) app.use(`/webhooks/${extension.id}`, router)
 }
 
 app.use(express.json({ limit: '10mb' }))
@@ -1142,6 +1158,10 @@ app.get('/api/locale-config', (_req, res) => {
 app.get('/api/analytics-config', (_req, res) => {
   res.json(analyticsConfig())
 })
+
+/* development: Vite writes the page, and asks here for the packages it lists
+   (src/integrationApi/vitePlugin.ts). Public, as the page that lists them is. */
+if (!env.isProduction) app.get('/api/integration-clients', (_req, res) => res.json(clientPackages()))
 
 /* ------------------------------------------------------------------ */
 /* Design sync ingest: the doop-sync snippet on a foreign origin posts */
@@ -1283,7 +1303,8 @@ function loadFirst(target: (req: express.Request) => LoadTarget | undefined): ex
   }
 }
 
-/** Canvas routes that read no frame HTML: the canvas is not loaded for them. */
+/** Canvas routes that read no frame HTML: the canvas is not loaded for them, nor for an
+ *  integration's routes its `htmlFreeCanvasRoutes` lists. */
 const HTML_FREE_CANVAS_ROUTES: readonly [method: string, path: RegExp][] = [
   ['GET', /^\/(agents|fonts|members|component-libraries|components\/[^/]+\/revisions)$/],
   ['PUT', /^\/(thumbnail|guides\/[^/]+|pages\/[^/]+\/(background|flow-start))$/],
@@ -1319,6 +1340,8 @@ function canvasRouteTarget(req: express.Request): LoadTarget | undefined {
       : []
     return framesOfCanvas(canvasId, ids)
   }
+  /* last, so no integration's list can say anything about a core route's reads */
+  if (htmlFreeIntegrationRoute(req.method, req.path)) return undefined
   return wholeCanvas(canvasId)
 }
 
@@ -1773,7 +1796,7 @@ app.post('/api/canvases/:id/duplicate', async (req, res) => {
       ? sourceWs.id
       : undefined
   try {
-    const copy = await store.duplicateCanvas(source.id, req.user!.id, req.user!.name, { workspaceId })
+    const copy = await actions.duplicateCanvas(source.id, req.user!.id, req.user!.name, 'canvas', { workspaceId })
     res.json(copy && withWireComponents(copy))
   } catch (error) {
     console.error('[canvas] duplicate failed', error)
@@ -2638,6 +2661,12 @@ app.post(
     if (pageId !== undefined && !store.getCanvas(req.params.id)?.pages?.some((p) => p.id === pageId))
       return res.status(400).json({ error: 'page not found' })
     const actor = userActor(req)
+    /* a copy of a frame the person may read, or one deleted from this canvas that undo brings back */
+    const copiedFrom = actions.copySource(
+      req.params.id,
+      body.copiedFrom,
+      (canvas) => !!canvasRole(req.user!.id, canvas),
+    )
     /* `hidden`, `locked` and `z` let undo bring a deleted frame back as it was */
     const frame = await runCanvasWrite(req.params.id, {
       type: 'create-frame',
@@ -2653,6 +2682,7 @@ app.post(
         locked: locked === true,
         z,
         rotation: normalizeRotation(rotation),
+        ...(copiedFrom ? { copiedFrom } : {}),
       },
       actor,
     })
@@ -3352,7 +3382,7 @@ app.get('/api/frames/:id/versions/:versionId', async (req, res) => {
   /* stored as a frame's row is, its instances as references: rendered from the components
      as they are now, like the styles */
   const html = store.wakeHtml(frame.canvasId, version.html, frame.id)
-  res.json({ ...version, html: composedHtml(frame.canvasId, html) })
+  res.json({ ...version, html: composedHtml(frame, html) })
 })
 
 app.post(
@@ -3598,12 +3628,10 @@ app.post('/api/canvases/:id/import/discover', async (req, res) => {
    each extension mounts under /api/canvases/:id/<extension id> with the
    core's own canvas gate and import rate slot. */
 for (const extension of extensions) {
-  if (extension.canvasRouter) {
-    app.use(
-      `/api/canvases/:id/${extension.id}`,
-      extension.canvasRouter({ requireCanvas, takeImportSlot, undoRequest: undoRequestWrites }),
-    )
-  }
+  if (!extension.canvasRouter) continue
+  const helpers = { requireCanvas, takeImportSlot, undoRequest: undoRequestWrites }
+  const router = guardedHook(extension.id, 'canvasRouter', () => extension.canvasRouter!(helpers))
+  if (router) app.use(`/api/canvases/:id/${extension.id}`, router)
 }
 
 /* Imports write through the canvas write entry. Whatever fails (a capture, a file that cannot
@@ -3869,23 +3897,33 @@ app.get('/sitemap.xml', (_req, res) => {
     )
 })
 
-/* production: serve the built client */
+/* the client and stylesheet of each loaded integration package, in development too; nothing else
+   under /integrations/ (the Integrations page itself is /integrations) */
+app.get('/integrations/{*path}', servePackageFile)
+
+/* production: serve the built client. Every route that answers the app's page answers appPage(),
+   never dist/index.html as it is on disk, which lacks the packages' import map and list. Without a
+   complete build (logged at boot) those routes answer 503 and the API runs all the same. */
 if (env.isProduction) {
-  const dist = path.join(process.cwd(), 'dist')
-  app.use(express.static(dist))
+  const sendPage = (res: express.Response, write: (page: string) => string = (page) => page) => {
+    const page = appPage()
+    if (page === undefined) return res.status(503).type('text').send('This server has no client build to serve.')
+    /* revalidated on every load: a restart with a changed package changes the page */
+    return res.set('Cache-Control', 'no-cache').type('html').send(write(page))
+  }
+  app.get('/index.html', (_req, res) => sendPage(res))
+  app.use(express.static(DIST, { index: false }))
   /* a missing bundle or source map is a 404, not the app shell: HTML served
      as a .js or .map breaks module loads and source map resolution */
   app.get('/assets/{*splat}', (_req, res) => res.sendStatus(404))
   /* Safari reads Smart App Banners from the initial document, before React
      mounts. The native app checks the canvas link against its signed-in server. */
-  let canvasIndex: string | undefined
-  app.get('/c/:canvasId', (req, res) => {
-    canvasIndex ??= readFileSync(path.join(dist, 'index.html'), 'utf8')
-    const content = canvasAppBanner(req.params.canvasId, new URL(env.BETTER_AUTH_URL).origin)
-    res.type('html').send(canvasIndex.replace('</head>', `<meta name="apple-itunes-app" content="${content}"></head>`))
-  })
-  /* `root`: Express 5 refuses a file under a dot folder, and only the part below the root is checked */
-  app.get('/{*splat}', (_req, res) => res.sendFile('index.html', { root: dist }))
+  app.get('/c/:canvasId', (req, res) =>
+    sendPage(res, (page) =>
+      withAppBanner(page, canvasAppBanner(req.params.canvasId, new URL(env.BETTER_AUTH_URL).origin)),
+    ),
+  )
+  app.get('/{*splat}', (_req, res) => sendPage(res))
 }
 
 /* ------------------------------------------------- websocket */
@@ -3939,6 +3977,26 @@ async function loadForJoin(ws: WebSocket, canvasId: string, pageId: string, onDe
   }
 }
 
+/** What each integration package has for this person on this canvas (`initData`), by package
+ *  id, for the room's `init`. A package that answers nothing is left out, and so is one that
+ *  fails, answers what JSON cannot carry or has not answered within DOOP_INTEGRATIONS_HOOK_MS,
+ *  so one that hangs cannot hold every join: logged, the room opens without it. */
+async function integrationRoomData(canvasId: string, userId: string): Promise<Record<string, unknown>> {
+  const answers = await Promise.all(
+    extensions.map(async (extension): Promise<[string, unknown][]> => {
+      if (!extension.initData) return []
+      try {
+        const data = await withinHookBound(extension.initData(canvasId, userId), 'initData')
+        return data === undefined ? [] : [[extension.id, jsonCopy(data)]]
+      } catch (error) {
+        console.error(`[integrations] ${extension.id} initData failed for canvas ${canvasId}`, error)
+        return []
+      }
+    }),
+  )
+  return Object.fromEntries(answers.flat())
+}
+
 function joinAsGuest(
   ws: WebSocket,
   canvasId: string,
@@ -3987,7 +4045,7 @@ function joinAsGuest(
     decisions: [],
     proposals: [],
     selfColor: presence.color,
-    serverBuild: BUILD_ID,
+    serverBuild: buildId(),
   })
 }
 
@@ -4057,9 +4115,14 @@ wss.on('connection', (ws, upgradeReq) => {
         ws.close(4403, 'no access')
         return
       }
-      /* only the page the browser opens on is read; it asks for others as it opens them */
+      /* only the page the browser opens on is read; it asks for others as it opens them.
+         The integration packages' room data is read meanwhile: the checks below cover both waits */
       const pageId = joinPage(canvas, msg)
-      if (!(await loadForJoin(ws, msg.canvasId, pageId, onDemand))) return
+      const [loaded, integrations] = await Promise.all([
+        loadForJoin(ws, msg.canvasId, pageId, onDemand),
+        integrationRoomData(msg.canvasId, session.user.id),
+      ])
+      if (!loaded) return
       /* a socket that closed while it waited must not join: its close
          already ran, so it would sit in the room and pin the canvas */
       if (ws.readyState !== WebSocket.OPEN) return
@@ -4117,7 +4180,8 @@ wss.on('connection', (ws, upgradeReq) => {
         decisions: actions.getDecisions(msg.canvasId),
         proposals: actions.getProposals(msg.canvasId),
         selfColor: presence.color,
-        serverBuild: BUILD_ID,
+        serverBuild: buildId(),
+        integrations,
       })
       /* An admin looking at a canvas must not act on it. Announcing presence
          would impersonate the owner in the room; maybePlay would have the
@@ -4298,5 +4362,7 @@ server.listen({ port: PORT, host: HOST }, () => {
   /* automations fire from here: one tick a minute over the due rows */
   startScheduler()
   startMcpTokenPrune()
-  for (const extension of extensions) extension.startWorker?.()
+  for (const extension of extensions) {
+    if (extension.startWorker) void awaitedHook(extension.id, 'startWorker', () => extension.startWorker!())
+  }
 })

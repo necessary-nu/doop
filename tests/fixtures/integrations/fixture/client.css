@@ -1,0 +1,6 @@
+/* The fixture integration package's stylesheet, loaded with the page. Its card takes the brand
+   colour from the app's design tokens, which are global. */
+.fixture-badge {
+  color: var(--brand);
+  outline: 3px solid rgb(1, 2, 3);
+}

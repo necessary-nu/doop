@@ -1,0 +1,8 @@
+{
+  "id": "failing-migration",
+  "name": "Failing migration",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "server": "server.js",
+  "migrations": "migrations"
+}

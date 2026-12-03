@@ -1,0 +1,7 @@
+{
+  "id": "missing-dependency",
+  "name": "Missing dependency",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "server": "server.js"
+}

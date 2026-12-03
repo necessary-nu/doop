@@ -1,0 +1,7 @@
+{
+  "id": "throwing-worker",
+  "name": "Throwing worker",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "server": "server.js"
+}

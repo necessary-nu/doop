@@ -1,0 +1,7 @@
+{
+  "id": "unsupported-api",
+  "name": "Unsupported API",
+  "version": "1.0.0",
+  "apiVersion": 99,
+  "server": "server.js"
+}

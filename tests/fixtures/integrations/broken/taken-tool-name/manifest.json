@@ -1,0 +1,7 @@
+{
+  "id": "taken-tool-name",
+  "name": "Taken tool name",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "server": "server.js"
+}

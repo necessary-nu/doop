@@ -1,34 +1,54 @@
 import express from 'express'
 import * as meta from './meta.ts'
 import { extensions, OAuthStartError, type OAuthCallbackQuery, type OAuthConnect } from './extensions.ts'
+import { isAdmin } from './access.ts'
+import { packageStatuses } from './integrationLoader.ts'
+import { awaitedHook, guardedHook } from './integrationHooks.ts'
 import { DESKTOP_CONNECT_PATH, isDesktopState, markDesktopState, unmarkDesktopState } from '../shared/desktopConnect.ts'
+import type { IntegrationPackageStatus } from '../shared/integrationManifest.ts'
 
 /**
  * The Integrations page's surface, mounted at /api/integrations (behind the
  * session gate). Connections are per user — an integration is a thing you
  * hold, and automations you own draw on it. Each provider gets its own
- * sub-path and its own key in the status object.
+ * sub-path and its own key in the status object. The extensions' routes are
+ * mounted by `mountIntegrationRoutes`, once the integration packages have
+ * joined `extensions` at boot (server/integrationLoader.ts).
  */
 export const integrationsRouter = express.Router()
 
 interface IntegrationsStatus {
   meta: meta.MetaConnectionInfo & { enabled: boolean }
+  /** every folder of the integrations directory, loaded or not */
+  packages: IntegrationPackageStatus[]
   /** one key per extension (see server/extensions.ts) — the client side of
    *  each integration knows its own shape */
   [extension: string]: unknown
 }
 
-async function statusFor(userId: string): Promise<IntegrationsStatus> {
+/** An extension's entry in the status when its `connectionStatus` threw or rejected (logged), so one
+ *  integration's failure is not a 500 for everyone who opens Integrations. */
+const STATUS_FAILED = Object.freeze({ error: 'its connection status could not be read' })
+
+/** The Integrations page's status for the signed-in `user`: an instance admin is told in full why a
+ *  package did not load, everyone else in short (server/integrationLoader.ts). */
+async function statusFor(user: NonNullable<express.Request['user']>): Promise<IntegrationsStatus> {
+  const userId = user.id
   const metaRow = await meta.getConnection(userId)
-  const status: IntegrationsStatus = { meta: { enabled: meta.metaEnabled(), ...meta.connectionInfo(metaRow) } }
+  const status: IntegrationsStatus = {
+    meta: { enabled: meta.metaEnabled(), ...meta.connectionInfo(metaRow) },
+    packages: packageStatuses({ full: isAdmin(user) }),
+  }
   for (const extension of extensions) {
-    if (extension.connectionStatus) status[extension.id] = await extension.connectionStatus(userId)
+    if (!extension.connectionStatus) continue
+    const connection = () => extension.connectionStatus!(userId)
+    status[extension.id] = await awaitedHook(extension.id, 'connectionStatus', connection, STATUS_FAILED)
   }
   return status
 }
 
 integrationsRouter.get('/', async (req, res) => {
-  res.json(await statusFor(req.user!.id))
+  res.json(await statusFor(req.user!))
 })
 
 /* Meta's round trip. The state proves it began here for THIS user — a code
@@ -54,15 +74,12 @@ const metaOAuth: OAuthConnect = {
 
 integrationsRouter.delete('/meta', async (req, res) => {
   await meta.disconnect(req.user!.id)
-  res.json(await statusFor(req.user!.id))
+  res.json(await statusFor(req.user!))
 })
 
 /** Every OAuth integration by its URL segment: Meta, plus each extension
- *  that brings one. */
-const oauthConnections = new Map<string, OAuthConnect>([
-  ['meta', metaOAuth],
-  ...extensions.flatMap((e): [string, OAuthConnect][] => (e.oauth ? [[e.id, e.oauth]] : [])),
-])
+ *  that brings one (added by mountIntegrationRoutes). */
+const oauthConnections = new Map<string, OAuthConnect>([['meta', metaOAuth]])
 
 /** String values only: a repeated or nested parameter is not something any
  *  provider sends, so it is dropped rather than guessed at. */
@@ -90,7 +107,7 @@ async function finishOrExplain(id: string, oauth: OAuthConnect, userId: string, 
   }
 }
 
-for (const [id, oauth] of oauthConnections) {
+function mountOAuth(id: string, oauth: OAuthConnect) {
   /* `desktop: true` marks the state so the provider's redirect is relayed
      back to the app instead of finishing in the browser */
   integrationsRouter.post(`/${id}/start`, async (req, res, next) => {
@@ -136,17 +153,24 @@ export function relayDesktopCallback(
   res.redirect(`${DESKTOP_CONNECT_PATH}?${params}`)
 }
 
-/* Each extension's other connect routes mount under its id; success
-   responses that should show the fresh status get it from statusFor. */
-for (const extension of extensions) {
-  if (extension.connectRouter) {
-    integrationsRouter.use(
-      `/${extension.id}`,
-      extension.connectRouter({
-        respondWithStatus: async (req, res) => {
-          res.json(await statusFor(req.user!.id))
-        },
-      }),
-    )
+/** Mount every OAuth round trip (Meta's and each extension's), then each
+ *  extension's other connect routes under its id. Called once at boot by
+ *  server/index.ts, after the integration packages have loaded: until then
+ *  `extensions` holds only the built-ins. Success responses that should show
+ *  the fresh status get it from statusFor. */
+export function mountIntegrationRoutes(): void {
+  for (const extension of extensions) {
+    if (extension.oauth) oauthConnections.set(extension.id, extension.oauth)
+  }
+  for (const [id, oauth] of oauthConnections) mountOAuth(id, oauth)
+  const helpers = {
+    respondWithStatus: async (req: express.Request, res: express.Response) => {
+      res.json(await statusFor(req.user!))
+    },
+  }
+  for (const extension of extensions) {
+    if (!extension.connectRouter) continue
+    const router = guardedHook(extension.id, 'connectRouter', () => extension.connectRouter!(helpers))
+    if (router) integrationsRouter.use(`/${extension.id}`, router)
   }
 }

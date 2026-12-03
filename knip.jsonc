@@ -9,8 +9,14 @@
     "server/stallWatcher.mjs",
     // the Gemini cloud worker's own container (workers/gemini/Dockerfile)
     "server/geminiCloudWorkerMain.ts",
+    // what integration packages are handed at boot (server/integrationLoader.ts); its types are for
+    // the packages and the published types package, not for Doop
+    "server/integrationApi.ts",
     // bundled by esbuild into every frame's srcdoc (src/frame-runtime/vitePlugin.ts)
     "src/frame-runtime/main.ts",
+    // entries of the app build that integration packages load through the page's import map
+    // (src/integrationApi/vitePlugin.ts); nothing in this repository imports them
+    "src/integrationApi/{index,react,react-jsx-runtime,react-dom}.ts",
     // bundled by scripts/build-*.mjs
     "cli/doop.ts",
     "cli/doop-storybook.ts",
