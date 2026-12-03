@@ -2,6 +2,7 @@ import type { ClientMessage, ServerMessage } from '../../shared/types'
 import { isPeerViewport } from '../../shared/viewport'
 import { roleAllows } from '../../shared/canvasRole'
 import { canvasPages, framePageId } from '../../shared/pages'
+import type { ClientIntegration } from '../integrations'
 import { getIdentity } from './identity'
 import { pageReady } from './pages'
 import { useStore } from './store'
@@ -86,7 +87,7 @@ function open() {
     } catch {
       return
     }
-    handle(msg)
+    handle(msg, canvasId)
   }
 
   s.onclose = (ev) => {
@@ -269,7 +270,37 @@ function waitForPages(wanted: () => readonly string[] | Error): Promise<void> {
   })
 }
 
-function handle(msg: ServerMessage) {
+type RoomListener = Pick<ClientIntegration, 'id' | 'onRoomData' | 'onRoomMessage'>
+
+/* the integrations the room's data and messages go to; none until the app wires them */
+let roomListeners: () => readonly RoomListener[] = () => []
+
+/** Where the room hands integration data and messages: the app's integrations, read each time
+ *  something arrives. The app wires it as it boots (src/main.tsx); this module does not import the
+ *  registry, whose built-ins need a browser to load. */
+export function roomIntegrationsThrough(listeners: () => readonly RoomListener[]) {
+  roomListeners = listeners
+}
+
+/** Tell each integration what the room sent: one that throws is logged, and the room and the
+ *  other integrations go on. */
+function tellIntegrations(tell: (integration: RoomListener) => void) {
+  for (const integration of roomListeners()) {
+    try {
+      tell(integration)
+    } catch (error) {
+      console.error(`[integrations] ${integration.id} failed on what the room sent it`, error)
+    }
+  }
+}
+
+/** An integration's entry in `init`'s room data. Own keys only: a package's id may be any
+ *  lowercase word, `constructor` too. */
+function roomDataOf(roomData: Record<string, unknown> | undefined, id: string): unknown {
+  return roomData && Object.hasOwn(roomData, id) ? roomData[id] : undefined
+}
+
+function handle(msg: ServerMessage, canvasId: string) {
   const s = useStore.getState()
   const me = getIdentity().clientId
   switch (msg.type) {
@@ -301,6 +332,9 @@ function handle(msg: ServerMessage) {
       s.setProposals(msg.proposals)
       joined = true
       requestWantedPages()
+      tellIntegrations((integration) =>
+        integration.onRoomData?.(canvasId, roomDataOf(msg.integrations, integration.id)),
+      )
       break
     case 'page:frames':
       requested.delete(msg.pageId)
@@ -414,6 +448,11 @@ function handle(msg: ServerMessage) {
       break
     case 'activity':
       s.pushActivity(msg.item)
+      break
+    case 'integration':
+      tellIntegrations((integration) => {
+        if (integration.id === msg.id) integration.onRoomMessage?.(canvasId, msg.payload)
+      })
       break
   }
 }

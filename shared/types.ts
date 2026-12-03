@@ -687,6 +687,9 @@ export type ServerMessage =
       selfColor: string
       /** id of the client bundle the server is serving; 'dev' outside production */
       serverBuild: string
+      /** each integration package's room data for this person, by package id: what its
+       *  `initData` answered. A signed-out guest is sent none */
+      integrations?: Record<string, unknown>
     }
   /** the share link changed: the receiver's role on this canvas now */
   | { type: 'role'; role: CanvasRole }
@@ -751,6 +754,9 @@ export type ServerMessage =
   | { type: 'asset:described'; assetId: string; description: string }
   | { type: 'canvas:deleted' }
   | { type: 'activity'; item: ActivityItem }
+  /** what the integration package `id` sent the room (its `doop.broadcast`), once the
+   *  operation that sent it committed; never sent to a signed-out guest */
+  | { type: 'integration'; id: string; payload: unknown }
 
 const CURSOR_PALETTE = [
   '#2743EE', // cursor blue — the brand accent leads
