@@ -12,7 +12,7 @@ vi.mock('../src/lib/api', async (load) => {
 
 const { claimNewCanvas, initDesktopShell, newCanvasFromShortcut, setTabsUser, useTabs } =
   await import('../src/lib/desktop')
-const { ACTIONS, NEW_CANVAS_SHORTCUT, actionById, dispatchActionKey, setActionHost } =
+const { canvasActions, NEW_CANVAS_SHORTCUT, actionById, dispatchActionKey, setActionHost } =
   await import('../src/lib/actions/registry')
 const { matchesChord } = await import('../src/lib/actions/chords')
 const { api } = await import('../src/lib/api')
@@ -64,7 +64,9 @@ it('shows the chord on File → New canvas, but leaves the key to the shell', ()
   }
   expect(newCanvas).not.toHaveBeenCalled()
   /* and no other command sits on the chord */
-  const takers = ACTIONS.filter((a) => a.keys?.some((chord) => matchesChord(keyN({ metaKey: true }), chord, true)))
+  const takers = canvasActions().filter((a) =>
+    a.keys?.some((chord) => matchesChord(keyN({ metaKey: true }), chord, true)),
+  )
   expect(takers.map((a) => a.id)).toEqual(['new-canvas'])
 })
 

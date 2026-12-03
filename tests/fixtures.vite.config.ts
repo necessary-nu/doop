@@ -4,9 +4,11 @@ import app from '../vite.config.ts'
 
 /* The production build the browser tests load (tests/browser.ts runs it once
    per test run): the app's own build with every fixture page as an entry
-   beside index.html, minified as it ships. No .env file is read, so the pages
-   are the same on every machine, and no source maps are written: nothing
-   reads them, and the build stays about a second. */
+   beside the app's (index.html and the integration entries, which come from
+   vite.config.ts: named entries merge by name, prefixed `fixture-` so none takes
+   an app entry's place), minified as it ships. No .env file is read, so the
+   pages are the same on every machine, and no source maps are written:
+   nothing reads them, and the build stays about a second. */
 const pages: UserConfig = {
   logLevel: 'error',
   envDir: false,
@@ -14,13 +16,12 @@ const pages: UserConfig = {
     emptyOutDir: true,
     sourcemap: false,
     reportCompressedSize: false,
-    rollupOptions: {
-      input: [
-        'index.html',
-        ...readdirSync('tests/fixtures')
+    rolldownOptions: {
+      input: Object.fromEntries(
+        readdirSync('tests/fixtures')
           .filter((name) => name.endsWith('.html'))
-          .map((name) => `tests/fixtures/${name}`),
-      ],
+          .map((name) => [`fixture-${name.slice(0, -'.html'.length)}`, `tests/fixtures/${name}`]),
+      ),
     },
   },
 }

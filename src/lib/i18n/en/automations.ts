@@ -205,6 +205,13 @@ export const automations = {
   metaNotConfigured: 'Not configured on this server — set META_APP_ID and META_APP_SECRET.',
   disconnectTitle: 'Disconnect {name}?',
 
+  /* Integration packages */
+  packagesTitle: 'Installed packages',
+  packagesBlurb:
+    'Integrations this server runs from its integrations folder. Its administrator installs and updates them.',
+  packageNotLoaded: 'Not loaded',
+  packageNotInBrowser: 'Not loaded in this browser',
+
   /* Linear */
   installFailed: 'Could not install Doop.',
   linearConnectFailed: 'Could not connect Linear.',

@@ -7,6 +7,7 @@ import { Input } from '../../components/ui/input'
 import { Modal, ModalActions, ModalLede, ModalTitle } from '../../components/ui/modal'
 import { Note } from '../../components/ui/note'
 import { DisconnectButton, IntegrationCard } from '../ui'
+import { linearAutomationStep } from './automationStep'
 import { BrandMark } from '@/components/ui/brand-mark'
 import { useT } from '@/lib/i18n'
 
@@ -216,12 +217,13 @@ function LinearSettingsCard({ status, busy, setBusy, setStatus, requestDisconnec
   )
 }
 
-export const linearIntegration: ClientIntegration = {
+export const linearIntegration = {
   id: 'linear',
   name: 'Linear',
   Tile: LinearTile,
+  automationStep: linearAutomationStep,
   SettingsCard: LinearSettingsCard,
   isConnected: (status) => statusOf(status).connected,
   disconnect: () => req<IntegrationsStatus>('/api/integrations/linear', { method: 'DELETE' }),
   disconnectCopy: 'automations.linearDisconnectCopy',
-}
+} satisfies ClientIntegration

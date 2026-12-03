@@ -3,6 +3,7 @@ import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 import { fileURLToPath } from 'node:url'
 import { frameRuntime } from './src/frame-runtime/vitePlugin.ts'
+import { INTEGRATION_ENTRIES, integrationEntries, integrationPage } from './src/integrationApi/vitePlugin.ts'
 
 /* Dev ports. The defaults are the only ones anyone normally needs; the env
    overrides exist so a second worktree can run its own pair without fighting
@@ -26,11 +27,17 @@ const clipboardTests = [
 ]
 
 export default defineConfig({
-  plugins: [react(), tailwindcss(), frameRuntime()],
+  plugins: [react(), tailwindcss(), frameRuntime(), integrationEntries(), integrationPage(api)],
   test: {
     /* agent worktrees live under .claude/ inside the repo; their copies of the
        suite must not run as ours */
     exclude: notTests,
+    /* the name an integration package's client.js imports Doop's client API by, which a page
+       resolves through its import map: a component test importing the fixture package's client
+       resolves it to the source */
+    alias: {
+      '@doop-design/integration-api': fileURLToPath(new URL('./src/integrationApi/index.ts', import.meta.url)),
+    },
     setupFiles: ['tests/setup.ts'],
     /* runs on every invocation; the projects below carry the setup that costs */
     globalSetup: ['tests/globalSetup.ts'],
@@ -74,10 +81,22 @@ export default defineConfig({
     testTimeout: 30_000,
     slowTestThreshold: 2_000,
   },
-  /* Error tracking resolves minified stack frames through the .map next to
-     each bundle. The source is public (AGPL), so the maps are too; browsers
-     only fetch them when devtools open. */
-  build: { sourcemap: true },
+  build: {
+    /* Error tracking resolves minified stack frames through the .map next to
+       each bundle. The source is public (AGPL), so the maps are too; browsers
+       only fetch them when devtools open. */
+    sourcemap: true,
+    /* Integration packages import React, ReactDOM and the client API through
+       the page's import map, which the server writes from the manifest:
+       entries of this build beside index.html, so a package shares the app's
+       React and store (src/integrationApi/vitePlugin.ts). An app build drops
+       an entry's exports unless told to keep them. */
+    manifest: true,
+    rolldownOptions: {
+      input: { index: fileURLToPath(new URL('./index.html', import.meta.url)), ...INTEGRATION_ENTRIES },
+      preserveEntrySignatures: 'exports-only',
+    },
+  },
   /* mupdf finds its .wasm next to its own module through `import.meta.url`;
      pre-bundling would move the module and lose the file */
   optimizeDeps: { exclude: ['mupdf'] },
@@ -106,6 +125,8 @@ export default defineConfig({
       '/local-agent': { target: api },
       /* frame images only — a bare '/i' prefix would swallow /integrations */
       '/i/': { target: api },
+      /* an integration package's files, /integrations/<id>/<file>; /integrations is the app's page */
+      '^/integrations/[^/]+/': { target: api },
       '/a/': { target: api },
       '/u/': { target: api },
       '/ingest': { target: api },
