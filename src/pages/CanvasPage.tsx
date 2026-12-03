@@ -46,6 +46,7 @@ import { useCanvasAppBanner } from '../lib/nativeApp'
 import { noteActiveDay } from '../lib/githubStar'
 import { Onboarding } from '../components/Onboarding'
 import { ErrorBoundary } from '../components/ui/error-boundary'
+import { IntegrationBarItems } from '../components/IntegrationSlots'
 import { AccessBanner } from '../components/AccessBanner'
 import { ShareModal } from '../components/ShareModal'
 import { ExportModal } from '../components/ExportModal'
@@ -947,6 +948,7 @@ export function CanvasPage({
           <LivePresence me={meFace} others={others} onRenameSelf={() => setRenaming(true)} />
         </div>
         <div className="ml-auto flex flex-none items-center gap-2 max-md:hidden">
+          <IntegrationBarItems canvasId={canvasId} />
           {!guest && (
             <BarPill>
               {!readOnly && (

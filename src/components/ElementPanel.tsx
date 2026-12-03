@@ -51,6 +51,7 @@ import { Textarea } from './ui/textarea'
 import { ImageFill } from './ImageFill'
 import { InteractionsPanel } from './InteractionsPanel'
 import { ComponentSection } from './ComponentSection'
+import { IntegrationSections } from './IntegrationSlots'
 import { Tooltip } from './ui/tooltip'
 import { familyWeights, fontStack, libraryFamilies } from '../../shared/fonts'
 import { WEB_FONTS, webFontStack } from '../../shared/webFonts'
@@ -372,6 +373,9 @@ export function ElementPanel({
               </div>
             ) : (
               <Waiting hasText={hasText} />
+            )}
+            {!multiple && (
+              <IntegrationSections slot="elementSection" props={{ frame, selector, elementId: node?.elementId }} />
             )}
             {!multiple && <LayerExportSection frame={frame} target={{ selector, name: name ?? 'element' }} />}
           </PanelBody>

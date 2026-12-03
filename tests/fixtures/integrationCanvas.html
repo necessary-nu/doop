@@ -1,0 +1,198 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module">
+      import React from 'react'
+      import { createRoot } from 'react-dom/client'
+      import { CanvasPage } from '/src/pages/CanvasPage.tsx'
+      import { TooltipProvider } from '/src/components/ui/tooltip.tsx'
+      import { clientIntegrations, registerIntegration } from '/src/integrations/index.tsx'
+      import { composeFramesThrough } from '/src/lib/frameCompose.ts'
+      import { undo, redo } from '/src/lib/history.ts'
+      import {
+        ensureElementId,
+        onFrameShown,
+        recordIntegration,
+        saveFrameHtml,
+        useStore,
+      } from '/src/integrationApi/index.ts'
+      import '/src/styles.css'
+
+      /* The real canvas page (as canvasPage.html has it) with three integration
+         packages registered before it mounts, as src/main.tsx registers a
+         package's client: `planning` and `l10n` draw the markers the test
+         hands them, `broken` draws none and throws from its hook once the test
+         says so. `l10n` composes the translations the test hands it into the
+         frames, and `broken` throws from its `apply` once the test gives it
+         data. The client API is called as a package calls it. */
+
+      const canvasId = 'c'
+      const NONE = []
+      let markers = {}
+      let broken = false
+      const listeners = new Set()
+      const subscribe = (listener) => {
+        listeners.add(listener)
+        return () => listeners.delete(listener)
+      }
+      const changed = () => listeners.forEach((listener) => listener())
+      const clicks = []
+
+      /* each marker the test gives, `{ elementId, label, clickable? }`, as an ElementMarker */
+      function packageMarkers(id, frameId) {
+        const given = React.useSyncExternalStore(subscribe, () => markers[id] ?? NONE)
+        return given
+          .filter((marker) => marker.frameId === frameId)
+          .map(({ elementId, label, clickable }) => ({
+            elementId,
+            key: label,
+            title: `${id}: ${label}`,
+            content: React.createElement('span', { 'data-label': label }, label),
+            ...(clickable ? { onClick: () => clicks.push(label) } : {}),
+          }))
+      }
+
+      registerIntegration({
+        id: 'planning',
+        name: 'Planning',
+        useMarkers: (frameId) => packageMarkers('planning', frameId),
+      })
+      /* `translations[frameId]` maps an element id to the text the frame shows in its place.
+         `apply` swaps it in and keeps the element's own text in a package attribute; `strip`
+         puts the element's own text back, and takes a text that is no longer the translation
+         as the person's edit: it notes the edit, as a package sends it to its server, and
+         takes it as the translation. Both read elements holding text alone. */
+      let translations = {}
+      const edits = []
+      const UNTRANSLATED = /<(\w+)([^>]*) data-doop-id="([^"]+)"([^>]*)>([^<]*)<\/\1>/g
+      const TRANSLATED = /<(\w+)([^>]*) data-l10n-source="([^"]*)"([^>]*)>([^<]*)<\/\1>/g
+      const l10nCompose = {
+        frameData: (frameId) => translations[frameId],
+        subscribe,
+        apply: (html, data) =>
+          html.replace(UNTRANSLATED, (element, tag, before, id, after, text) =>
+            id in data && !element.includes('data-l10n-source')
+              ? `<${tag}${before} data-doop-id="${id}"${after} data-l10n-source="${text}">${data[id]}</${tag}>`
+              : element,
+          ),
+        strip: (html, frameId) =>
+          html.replace(TRANSLATED, (element, tag, before, source, after, shown) => {
+            const id = /data-doop-id="([^"]+)"/.exec(before + after)?.[1]
+            if (id && shown !== translations[frameId]?.[id]) {
+              edits.push({ frameId, elementId: id, text: shown })
+              translations = { ...translations, [frameId]: { ...translations[frameId], [id]: shown } }
+              changed()
+            }
+            return `<${tag}${before}${after}>${source}</${tag}>`
+          }),
+      }
+
+      let brokenData = {}
+      const brokenCompose = {
+        frameData: (frameId) => brokenData[frameId],
+        subscribe,
+        apply: () => {
+          throw new Error('the broken package’s apply')
+        },
+        strip: (html) => html,
+      }
+
+      registerIntegration({
+        id: 'l10n',
+        name: 'Localisation',
+        useMarkers: (frameId) => packageMarkers('l10n', frameId),
+        compose: l10nCompose,
+      })
+      registerIntegration({
+        id: 'broken',
+        name: 'Broken',
+        useMarkers: () => {
+          if (React.useSyncExternalStore(subscribe, () => broken)) throw new Error('the broken package’s markers')
+          return NONE
+        },
+        compose: brokenCompose,
+      })
+      /* as src/main.tsx wires them */
+      composeFramesThrough(clientIntegrations)
+
+      /* a package's own data, which its undo step puts back */
+      const linked = { state: 'unlinked', calls: [] }
+
+      window.canvasPageHarness = {
+        seed: (frames, canvas) =>
+          useStore
+            .getState()
+            .setCanvas({ id: canvasId, name: 'Canvas', frames, role: 'edit', createdAt: 0, updatedAt: 0, ...canvas }),
+        frameHtml: (id) => useStore.getState().canvas.frames.find((frame) => frame.id === id).html,
+      }
+      window.integrationHarness = {
+        setMarkers: (id, list) => {
+          markers = { ...markers, [id]: list }
+          changed()
+        },
+        breakMarkers: () => {
+          broken = true
+          changed()
+        },
+        clicks: () => clicks,
+        /* the frame as the room would send it after an edit elsewhere */
+        patchFrame: (id, patch) => useStore.getState().patchFrameLocal(id, patch),
+        selectedElement: () => useStore.getState().selectedElement,
+        notice: () => useStore.getState().notice?.text ?? null,
+        undo,
+        redo,
+        saveFrameHtml: (id, html) =>
+          saveFrameHtml(
+            useStore.getState().canvas.frames.find((frame) => frame.id === id),
+            html,
+          ),
+        link: () => {
+          linked.state = 'linked'
+          recordIntegration({
+            label: 'Link to ENG-42',
+            undo: async () => {
+              await new Promise((resolve) => setTimeout(resolve, 20))
+              linked.calls.push('undo')
+              linked.state = 'unlinked'
+            },
+            redo: async () => {
+              await new Promise((resolve) => setTimeout(resolve, 20))
+              linked.calls.push('redo')
+              linked.state = 'linked'
+            },
+          })
+        },
+        linked: () => ({ ...linked, calls: [...linked.calls] }),
+        ensureElementId,
+      }
+      /* how many times the watched frame said it shows a new document */
+      let shown = 0
+      let unwatch = null
+      window.composeHarness = {
+        translate: (frameId, map) => {
+          translations = { ...translations, [frameId]: map }
+          changed()
+        },
+        translationEdits: () => [...edits],
+        breakCompose: (frameId) => {
+          brokenData = { ...brokenData, [frameId]: { broken: true } }
+          changed()
+        },
+        watchShown: (frameId) => {
+          shown = 0
+          unwatch = onFrameShown(frameId, () => (shown += 1))
+        },
+        shown: () => shown,
+        unwatch: () => unwatch?.(),
+      }
+      createRoot(document.getElementById('root')).render(
+        React.createElement(TooltipProvider, null, React.createElement(CanvasPage, { canvasId })),
+      )
+    </script>
+  </body>
+</html>

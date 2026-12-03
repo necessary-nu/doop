@@ -11,7 +11,7 @@ import {
 } from 'react'
 import type { Frame } from '../../shared/types'
 import type { WireComponentDef } from '../../shared/components'
-import { canEditOpenCanvas, pickedSelectors, useStore } from '../lib/store'
+import { canEditOpenCanvas, pickedSelectors, useStore, type LayersTab } from '../lib/store'
 import { layerPlacement } from '../lib/frameBridge'
 import { currentPageCanvas, usePageCanvas } from '../lib/pages'
 import { PagesPanel, sectionHeading } from './PagesPanel'
@@ -77,6 +77,13 @@ import { Tooltip } from './ui/tooltip'
 import { Toolbar, ToolbarControl } from './ui/toolbar'
 import { ContextMenu, ContextMenuTrigger } from './ui/context-menu'
 import { ElementContextMenu } from './ElementContextMenu'
+import {
+  fillsSlot,
+  IntegrationBadges,
+  IntegrationIcon,
+  integrationLayersTabs,
+  IntegrationTabPanel,
+} from './IntegrationSlots'
 import {
   ChevronDownIcon,
   ChevronRightIcon,
@@ -233,6 +240,8 @@ function visibleRows(frames: Frame[], query: string, expanded: Set<string>): Vis
   return rows
 }
 
+const BUILT_IN_TABS: ReadonlySet<LayersTab> = new Set(['layers', 'components', 'tokens'])
+
 /** The Layers rail: every frame on the canvas, opening into the element tree
  *  of its HTML. Selection runs both ways — a row selects the element in the
  *  frame, a click in the frame highlights its row. */
@@ -251,15 +260,21 @@ export function LayersPanel({
 }) {
   /* a row's pointerleave never fires if the panel goes away under it */
   useEffect(() => () => useStore.getState().setHoveredLayer(null), [])
-  /* which of the panel's two faces shows: the layer tree, or the design
-     tokens; in the store so the collapsed rail can open straight onto one */
-  const tab = useStore((s) => s.layersTab)
+  /* which of the panel's faces shows: the layer tree, the components, the
+     design tokens or an integration's tab; in the store so the collapsed rail
+     can open straight onto one */
+  const integrationTabs = integrationLayersTabs()
+  const storedTab = useStore((s) => s.layersTab)
+  /* an integration's tab whose integration this page does not have shows the tree */
+  const integrationTab = integrationTabs.find(({ value }) => value === storedTab)
+  const tab = BUILT_IN_TABS.has(storedTab) || integrationTab ? storedTab : 'layers'
   const setTab = useStore((s) => s.setLayersTab)
   /* view and comment links browse the tree; nothing in it moves or changes */
   const readOnly = useStore((s) => !canEditOpenCanvas(s))
+  const canvasId = useStore((s) => s.canvas?.id)
   /* the Components tab wears a dot while its library waits on someone: changes
      not yet published, or published updates not yet taken */
-  const libraryStatus = useLibraryStatus(useStore((s) => s.canvas?.id))
+  const libraryStatus = useLibraryStatus(canvasId)
   const attention = libraryAttention(libraryStatus)
   const libraryWaits = !readOnly && attention.unpublished + attention.updates > 0
   const pageCanvas = usePageCanvas()
@@ -769,8 +784,8 @@ export function LayersPanel({
         surface === 'docked' && 'left-0 w-[264px] border-r',
       )}
     >
-      {/* the panel's two faces as icon tabs, the collapse control at the far end */}
-      <PanelTabsRoot value={tab} onValueChange={(next) => setTab(next as typeof tab)} className="flex-none">
+      {/* the panel's faces as icon tabs, the collapse control at the far end */}
+      <PanelTabsRoot value={tab} onValueChange={(next) => setTab(next as LayersTab)} className="flex-none">
         <PanelHeader className="h-10 pl-2">
           <PanelTabs aria-label={t('panels.layersTabsAria')}>
             <PanelIconTab value="layers" icon={<LayersIcon />} title={t('panels.layersTitle')}>
@@ -791,6 +806,19 @@ export function LayersPanel({
             <PanelIconTab value="tokens" icon={<BracesIcon />} title={t('panels.layersTabTokens')}>
               {t('panels.layersTabTokens')}
             </PanelIconTab>
+            {integrationTabs.map(({ value, tab: integration, label: labelIn }) => {
+              const label = labelIn(t)
+              return (
+                <PanelIconTab
+                  key={value}
+                  value={value}
+                  icon={<IntegrationIcon icon={integration.icon} />}
+                  title={label}
+                >
+                  {label}
+                </PanelIconTab>
+              )
+            })}
           </PanelTabs>
           {surface === 'inline' ? (
             <PanelClose label={t('common.close')} onClick={onClose} />
@@ -810,6 +838,9 @@ export function LayersPanel({
         </PanelHeader>
       </PanelTabsRoot>
       {tab === 'components' && <ComponentsPanel />}
+      {integrationTab && canvasId && (
+        <IntegrationTabPanel key={integrationTab.value} tab={integrationTab.tab} canvasId={canvasId} />
+      )}
       {tab === 'tokens' && (
         <PanelBody className="flex flex-col pb-2">
           <TokensSection />
@@ -1116,6 +1147,7 @@ function FrameRow({
                     style={{ background: p.color }}
                   />
                 ))}
+                <IntegrationBadges frame={frame} selector={null} />
               </>
             }
           />
@@ -1208,6 +1240,12 @@ function NodeRow({
           }
           label={label}
           detail={standalone || componentName ? undefined : node.detail}
+          /* the trailing slot is only made for a row with something to put there */
+          trailing={
+            fillsSlot('layerBadge') ? (
+              <IntegrationBadges frame={frame} selector={node.selector} elementId={node.elementId} />
+            ) : undefined
+          }
           selected={selected}
           reveal={reveal}
           /* a standalone element is hidden by its frame or by its own

@@ -2,7 +2,7 @@ import type { ReactNode } from 'react'
 import type { Frame } from '../../shared/types'
 import { canvasPages, framePageId } from '../../shared/pages'
 import { chordHint, firstChord } from '../lib/actions/chords'
-import { actionById, isEnabled, runAction } from '../lib/actions/registry'
+import { actionById, actionLabel, isEnabled, runAction } from '../lib/actions/registry'
 import { useT } from '../lib/i18n'
 import { moveFramesToPage } from '../lib/pageEdits'
 import { canEditOpenCanvas, useStore } from '../lib/store'
@@ -35,7 +35,7 @@ export function ActionMenuItem({
   const action = actionById(id)
   return (
     <ContextMenuItem tone={tone} disabled={disabled || !isEnabled(action)} onSelect={() => runAction(action)}>
-      {label ?? t(action.label)}
+      {label ?? actionLabel(action, t)}
       <ActionHint id={id} />
     </ContextMenuItem>
   )

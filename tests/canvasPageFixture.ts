@@ -1,4 +1,4 @@
-import type { Page } from 'puppeteer-core'
+import type { HTTPRequest, Page } from 'puppeteer-core'
 import type { WireComponentDef } from '../shared/components'
 import type { DesignToken } from '../shared/designTokens'
 import type { AgentTask, Canvas, CanvasPageInfo, Frame } from '../shared/types'
@@ -47,8 +47,13 @@ export async function openCanvasPage(
   await showCanvasPage(page, frames, search, canvas)
 }
 
-/** The stubs alone, for a test that has something to do before the page loads. */
-export async function prepareCanvasPage(page: Page): Promise<void> {
+/** The stubs alone, for a test that has something to do before the page loads. `answer` is
+ *  asked first about each API request, and gives the JSON body to answer it with, or undefined
+ *  for the stubs' own answer. */
+export async function prepareCanvasPage(
+  page: Page,
+  answer: (request: HTTPRequest) => unknown = () => undefined,
+): Promise<void> {
   await page.evaluateOnNewDocument(() => {
     Object.defineProperty(window, 'WebSocket', {
       value: class {
@@ -63,23 +68,26 @@ export async function prepareCanvasPage(page: Page): Promise<void> {
     const path = new URL(request.url()).pathname
     if (!path.startsWith('/api/')) return void request.continue()
     const body =
-      path === '/api/auth/get-session'
+      answer(request) ??
+      (path === '/api/auth/get-session'
         ? { user: { id: 'u', name: 'Tester', email: 'tester@test.dev' }, session: { id: 's', userId: 'u' } }
         : path === '/api/canvases/c/fonts'
           ? []
-          : {}
+          : {})
     void request.respond({ status: 200, contentType: 'application/json', body: JSON.stringify(body) })
   })
 }
 
-/** Load the fixture, or load it again, on a prepared page. */
+/** Load the fixture, or load it again, on a prepared page. `fixture` is another page that sets
+ *  up `canvasPageHarness` the same way, with something of its own around the canvas page. */
 export async function showCanvasPage(
   page: Page,
   frames: Frame[],
   search = '',
   canvas: Partial<Canvas> = {},
+  fixture = 'canvasPage.html',
 ): Promise<void> {
-  await page.goto(fixtureUrl(`canvasPage.html${search}`))
+  await page.goto(fixtureUrl(`${fixture}${search}`))
   await page.waitForFunction(() => !!window.canvasPageHarness && !!document.querySelector('.stage'))
   await page.evaluate((frames, canvas) => window.canvasPageHarness.seed(frames, canvas), frames, canvas)
   /* an empty canvas has no frame title to wait for: its Layers rail is what shows */

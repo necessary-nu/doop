@@ -14,6 +14,8 @@ export type LayerKind = 'box' | 'text' | 'image' | 'svg'
 
 export interface LayerNode {
   selector: string
+  /** the element's `data-doop-id`; unset while it wears none */
+  elementId?: string
   tag: string
   /** what the row shows: a text element shows its text, anything else its tag */
   label: string
@@ -181,8 +183,10 @@ function nameOverrides(el: Element): string[] {
 function defaultNode(el: Element): LayerNode {
   const tag = el.tagName.toLowerCase()
   const drawingName = el.hasAttribute(DOOP_ATTR.drawing) ? el.getAttribute('data-name') : null
+  const elementId = el.getAttribute(DOOP_ATTR.id)
   const base = {
     selector: elementPath(el),
+    ...(elementId === null ? {} : { elementId }),
     tag,
     detail: drawingName ? '' : detailOf(el),
     hidden: el.hasAttribute(DOOP_ATTR.hidden),

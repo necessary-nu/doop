@@ -16,7 +16,8 @@
 
 import { firstChord, matchesChord, type Chord } from './actions/chords'
 import {
-  ACTIONS,
+  actionLabel,
+  canvasActions,
   MENUS,
   isEnabled,
   onActionHostChange,
@@ -106,7 +107,7 @@ function item(action: CanvasAction): NativeMenuItem {
   const chord = firstChord(action.keys, true)
   return {
     id: action.id,
-    label: t(action.label),
+    label: actionLabel(action, t),
     accelerator: chord && nativeAccelerator(chord),
     checkable: !!action.checked,
   }
@@ -124,8 +125,13 @@ function rows(actions: readonly CanvasAction[]): (NativeMenuItem | null)[] {
 /** Every menu the page puts in the bar, in the registry's order. */
 export function nativeMenus(): NativeMenu[] {
   return MENUS.map((menu) => {
-    const own = ACTIONS.filter((a) => a.menu === menu.id && !SHELL_OWNED.has(a.id))
-    const lead = menu.id === 'help' ? ACTIONS.filter((a) => HELP_LEAD.includes(a.id)).map(item) : []
+    const own = canvasActions().filter((a) => a.menu === menu.id && !SHELL_OWNED.has(a.id))
+    const lead =
+      menu.id === 'help'
+        ? canvasActions()
+            .filter((a) => HELP_LEAD.includes(a.id))
+            .map(item)
+        : []
     return { id: menu.id, label: t(menu.label), items: lead.length ? [...lead, null, ...rows(own)] : rows(own) }
   })
 }
@@ -133,10 +139,12 @@ export function nativeMenus(): NativeMenu[] {
 /** What each item in the bar shows now. */
 export function nativeStates(): NativeItemState[] {
   const inBar = (a: CanvasAction) => !SHELL_OWNED.has(a.id) && (a.menu !== 'general' || HELP_LEAD.includes(a.id))
-  return ACTIONS.filter(inBar).map((a) => {
-    const enabled = isEnabled(a)
-    return [a.id, enabled, a.checked ? enabled && a.checked() : null]
-  })
+  return canvasActions()
+    .filter(inBar)
+    .map((a) => {
+      const enabled = isEnabled(a)
+      return [a.id, enabled, a.checked ? enabled && a.checked() : null]
+    })
 }
 
 /* The shell's `key` flag reads the event AppKit is handling when the pick is
@@ -171,7 +179,7 @@ function echoesHeardKey(action: CanvasAction): boolean {
  *  keyboard's rules; a field in a frame counts as typing, since the page
  *  never saw that key. */
 export function runNativeItem(id: string, key: boolean) {
-  const action = ACTIONS.find((a) => a.id === id)
+  const action = canvasActions().find((a) => a.id === id)
   if (!action) return
   const focused = document.activeElement
   const byKey = echoesHeardKey(action) || key

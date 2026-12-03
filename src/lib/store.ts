@@ -26,7 +26,7 @@ import { roleAllows, type CanvasRole } from '../../shared/canvasRole'
 import type { SnapGuide } from './snap'
 import { isDrawingTool, type Tool } from './tools'
 import { setOutlines } from './frameBridge'
-import { readViewOptions, writeViewOptions, type ViewOption, type ViewOptions } from './viewOptions'
+import { readViewOptions, withMarkersToggled, writeViewOptions, type ViewOption, type ViewOptions } from './viewOptions'
 
 export interface Viewport {
   x: number
@@ -35,6 +35,9 @@ export interface Viewport {
 }
 
 export type PanelTab = 'tasks' | 'comments' | 'activity' | 'memory'
+
+/** A face of the Layers panel; an integration's is `<integration id>:<its tab id>`. */
+export type LayersTab = 'layers' | 'components' | 'tokens' | `${string}:${string}`
 
 /** A send from the Agents tab composer: in flight, or how the last one
  *  ended. Lives in the store because the composer unmounts with its tab and
@@ -119,8 +122,9 @@ export interface State {
   propertiesClosed: boolean
   /** the Layers rail is showing (desktop); the choice sticks across visits */
   layersOpen: boolean
-  /** which face the Layers panel shows: the layer tree, or the design tokens */
-  layersTab: 'layers' | 'components' | 'tokens'
+  /** which face the Layers panel shows: the layer tree, the components, the design tokens, or an
+   *  integration's tab */
+  layersTab: LayersTab
   /** ⌘. — every panel and toolbar is off screen, leaving only the canvas.
    *  A plain overlay flag: the panels' own open/closed state is untouched
    *  underneath, so toggling back shows exactly what was open before */
@@ -320,13 +324,15 @@ export interface State {
    *  opens and clicks open the slot again */
   openInspector(): void
   setLayersOpen(v: boolean): void
-  setLayersTab(tab: 'layers' | 'components' | 'tokens'): void
+  setLayersTab(tab: LayersTab): void
   toggleUiHidden(): void
   setPrototypeMode(on: boolean): void
   setViewport(v: Viewport): void
   setSnapGuides(guides: SnapGuide[]): void
   toggleRulers(): void
   toggleViewOption(name: ViewOption): void
+  /** show or hide the element markers of the integration package `id` */
+  toggleMarkers(id: string): void
   toggleOutlines(): void
   requestCollapseLayers(): void
   selectGuide(id: string | null): void
@@ -948,6 +954,12 @@ export const useStore = create<State>((set, get) => ({
   toggleViewOption: (name) =>
     set((s) => {
       const viewOptions = { ...s.viewOptions, [name]: !s.viewOptions[name] }
+      writeViewOptions(viewOptions)
+      return { viewOptions }
+    }),
+  toggleMarkers: (id) =>
+    set((s) => {
+      const viewOptions = withMarkersToggled(s.viewOptions, id)
       writeViewOptions(viewOptions)
       return { viewOptions }
     }),

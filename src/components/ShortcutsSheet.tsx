@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { useT } from '../lib/i18n'
 import { TOOLS } from '../lib/tools'
 import { boundOn, chordHint } from '../lib/actions/chords'
-import { ACTIONS, MENUS } from '../lib/actions/registry'
+import { actionLabel, canvasActions, MENUS } from '../lib/actions/registry'
 import { Kbd } from './ui/kbd'
 import { Modal, ModalTitle } from './ui/modal'
 import { SearchField } from './ui/search-field'
@@ -22,11 +22,13 @@ export function ShortcutsSheet({ onClose }: { onClose: () => void }) {
     ...MENUS.map((menu) => ({
       id: menu.id,
       label: t(menu.label),
-      rows: ACTIONS.filter((a) => a.menu === menu.id && a.keys?.some((k) => boundOn(k))).map((a) => ({
-        id: a.id,
-        label: t(a.label),
-        hints: a.keys!.filter((k) => boundOn(k)).map((k) => chordHint(k)),
-      })),
+      rows: canvasActions()
+        .filter((a) => a.menu === menu.id && a.keys?.some((k) => boundOn(k)))
+        .map((a) => ({
+          id: a.id,
+          label: actionLabel(a, t),
+          hints: a.keys!.filter((k) => boundOn(k)).map((k) => chordHint(k)),
+        })),
     })),
   ]
     .map((g) => ({ ...g, rows: g.rows.filter((r) => !q || r.label.toLowerCase().includes(q)) }))

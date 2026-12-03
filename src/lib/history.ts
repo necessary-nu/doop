@@ -11,6 +11,7 @@ import { frameHtmlReady } from './pages'
 import { loadFramePages } from './ws'
 import { savedByOthersSince } from './theirSaves'
 import { posthog } from './posthog'
+import { t } from './i18n'
 
 /** Local undo/redo for this client's own frame edits. Undo re-issues the
  *  inverse through the normal API, so every collaborator sees it live —
@@ -68,6 +69,28 @@ type Entry =
      page and the frames on it), so they run one after another: forward on
      redo, backwards on undo. */
   | { type: 'group'; entries: Entry[]; ordered?: boolean }
+  /* a write to an integration package's own data, which the package puts back itself; `at`:
+     when it was recorded or last extended (`IntegrationEdit.coalesce`) */
+  | { type: 'integration'; canvasId: string; edit: IntegrationEdit; at: number }
+
+/** A change an integration package made to its own data (a layer linked to a ticket, a page
+ *  switched to another language), as a step of the canvas's undo history. */
+export interface IntegrationEdit {
+  /** what the change did, in the language in use ("Link to ENG-42"): named when its undo or redo fails */
+  label?: string
+  /** put the package's data back as it was before the change; awaited, so the next step waits for it */
+  undo(): void | Promise<unknown>
+  /** make the change again */
+  redo(): void | Promise<unknown>
+  /** Makes a run of changes one step, as the editor makes one of a typing run: a change recorded
+   *  with the same `integration` (the package's id) and `key` (the package's name for what is
+   *  changing, a text being typed) as the step before extends that step instead of making one,
+   *  when it comes within the editor's typing window of that step's last change (1.5 s) and
+   *  nothing else was recorded, undone or redone since. The step then undoes with its first
+   *  change's `undo`, back to before the run, redoes with this change's `redo`, on to the last
+   *  state, and is named by this change's `label` when it has one. */
+  coalesce?: { integration: string; key: string }
+}
 
 const MAX = 100
 /* consecutive edits to the same fields land as one entry within this window
@@ -77,6 +100,9 @@ const COALESCE_MS = 1500
 let undoStack: Entry[] = []
 let redoStack: Entry[] = []
 let busy = false
+/* the integration step a package's next change of the same run may extend: the newest step,
+   until anything else is recorded, undone or redone */
+let extendable: Extract<Entry, { type: 'integration' }> | null = null
 /* saves still in flight from a drag: undo/redo wait for them so the inverse
    write never lands before (and gets overwritten by) the original */
 let inflight: Promise<unknown> = Promise.resolve()
@@ -96,10 +122,12 @@ export function historyEpoch() {
 export function clearHistory() {
   undoStack = []
   redoStack = []
+  extendable = null
   epoch++
 }
 
 function push(entry: Entry) {
+  extendable = null
   undoStack.push(entry)
   if (undoStack.length > MAX) undoStack.shift()
   redoStack = []
@@ -363,6 +391,34 @@ export function recordPageBackground(canvasId: string, pageId: string, before: s
   push({ type: 'page-background', canvasId, pageId, before, after })
 }
 
+/** Add a package's change to the open canvas's history, as one step, or as part of the step before
+ *  when it continues that step's run (`coalesce`): record it once the change has landed. With no
+ *  canvas open there is no history, and nothing is recorded. A step whose undo or redo fails is
+ *  dropped, and the person told. */
+export function recordIntegration(edit: IntegrationEdit) {
+  const canvasId = useStore.getState().canvas?.id
+  if (!canvasId) return
+  const now = Date.now()
+  const run = edit.coalesce
+  const top = extendable
+  if (
+    run &&
+    top &&
+    top === undoStack[undoStack.length - 1] &&
+    top.canvasId === canvasId &&
+    top.edit.coalesce?.integration === run.integration &&
+    top.edit.coalesce.key === run.key &&
+    now - top.at < COALESCE_MS
+  ) {
+    top.edit = { ...edit, label: edit.label ?? top.edit.label, undo: top.edit.undo }
+    top.at = now
+    return
+  }
+  const entry = { type: 'integration' as const, canvasId, edit, at: now }
+  push(entry)
+  if (run) extendable = entry
+}
+
 export type HistoryEntry = Entry
 
 export function recordCreate(frame: Frame): HistoryEntry {
@@ -619,8 +675,7 @@ function remapId(oldId: string, newId: string) {
     if (e.type === 'group' || e.type === 'transfer') e.entries.forEach(visit)
     else if (e.type === 'stack') {
       for (const w of [...e.before, ...e.after]) if (w.id === oldId) w.id = newId
-    } else if (e.type !== 'pages' && e.type !== 'guide' && e.type !== 'page-background' && e.frameId === oldId)
-      e.frameId = newId
+    } else if ('frameId' in e && e.frameId === oldId) e.frameId = newId
   }
   for (const e of [...undoStack, ...redoStack]) visit(e)
 }
@@ -631,7 +686,8 @@ async function recreate(e: { frameId: string; snapshot: Snapshot; version?: numb
   if (!canvas || canvas.id !== canvasId) throw new Error('ClientCanvas changed')
   const pages = canvasPages(canvas)
   if (!rest.pageId || !pages.some((p) => p.id === rest.pageId)) rest.pageId = pages[0]!.id
-  const f = await api.createFrame(canvasId, rest)
+  /* the frame the step before deleted, so what integrations keep for it follows it to its new id */
+  const f = await api.createFrame(canvasId, { ...rest, copiedFrom: { frameId: e.frameId, reason: 'restore' } })
   useStore.getState().upsertFrame(f)
   remapId(e.frameId, f.id)
   e.frameId = f.id
@@ -672,7 +728,7 @@ const changedNotice = (direction: 'undo' | 'redo') =>
    so undo/redo displays the page where the affected designs now live. */
 function selectionIds(e: Entry, direction: 'undo' | 'redo'): string[] {
   if (e.type === 'group' || e.type === 'transfer') return e.entries.flatMap((child) => selectionIds(child, direction))
-  if (e.type === 'pages' || e.type === 'guide' || e.type === 'page-background' || e.type === 'stack') return []
+  if (!('frameId' in e)) return []
   if (e.type === 'update' && 'pageId' in (direction === 'redo' ? e.after : e.before)) return [e.frameId]
   const recreated = e.type === (direction === 'redo' ? 'create' : 'delete')
   return recreated ? [e.frameId] : []
@@ -805,6 +861,9 @@ async function apply(e: Entry, direction: 'undo' | 'redo', guarded = false): Pro
       await restoreBackgrounds(canvas.id, forward ? e.after : e.before, restored)
       if (e.guides?.length) await restoreGuides(canvas.id, e.guides, restored)
     }
+  } else if (e.type === 'integration') {
+    if (useStore.getState().canvas?.id !== e.canvasId) throw new Error('ClientCanvas changed')
+    await (forward ? e.edit.redo() : e.edit.undo())
   } else if (e.type === 'guide') {
     await applyGuide(e, forward ? e.after : e.before)
   } else if (e.type === 'page-background') {
@@ -916,6 +975,11 @@ async function applyPageBackground(e: Extract<Entry, { type: 'page-background' }
   }
 }
 
+function integrationFailed({ label }: IntegrationEdit, direction: 'undo' | 'redo'): string {
+  if (direction === 'undo') return label ? t('canvas.undoFailed', { label }) : t('canvas.undoFailedUnnamed')
+  return label ? t('canvas.redoFailed', { label }) : t('canvas.redoFailedUnnamed')
+}
+
 async function step(direction: 'undo' | 'redo') {
   if (busy) return
   busy = true
@@ -926,6 +990,7 @@ async function step(direction: 'undo' | 'redo') {
     const from = direction === 'undo' ? undoStack : redoStack
     entry = from.pop()
     if (!entry) return
+    extendable = null
     const applied = await apply(entry, direction)
     if (applied) {
       const to = direction === 'undo' ? redoStack : undoStack
@@ -948,6 +1013,8 @@ async function step(direction: 'undo' | 'redo') {
       if (retry.applied) (direction === 'undo' ? redoStack : undoStack).push(retry.applied)
       useStore.getState().pushNotice(retry.message)
     }
+    if (entry?.type === 'integration' && entry.canvasId === useStore.getState().canvas?.id)
+      useStore.getState().pushNotice(integrationFailed(entry.edit, direction))
     /* the frame is gone or the canvas moved on — drop the entry */
     console.error(`${direction} failed`, err)
   } finally {

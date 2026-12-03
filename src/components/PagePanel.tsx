@@ -4,14 +4,15 @@ import { pageBackground } from '../../shared/pageBackground'
 import { useStore } from '../lib/store'
 import { setPageBackground } from '../lib/pageEdits'
 import { cn } from '../lib/utils'
-import { Panel, PanelClose, PanelHeader, type PanelSurface } from './ui/panel'
+import { Panel, PanelBody, PanelClose, PanelHeader, type PanelSurface } from './ui/panel'
 import { ColorField } from './ui/property-field'
 import { PageIcon } from './ui/icons'
 import { useT } from '@/lib/i18n'
+import { IntegrationSections } from './IntegrationSlots'
 
 /** The page's own settings, in the properties slot while nothing is
- *  selected, as Figma's Design panel shows "Page" then: today the canvas
- *  colour behind the page's frames. */
+ *  selected, as Figma's Design panel shows "Page" then: the canvas colour
+ *  behind the page's frames, then any integration's sections. */
 export function PagePanel({
   surface = 'floating',
   className,
@@ -59,22 +60,25 @@ export function PagePanel({
         </span>
         <PanelClose onClick={() => setOpen(false)} />
       </PanelHeader>
-      <section className="border-b border-line-soft px-3 py-2">
-        <h3 className="mb-1.5 flex h-5 items-center text-label font-normal text-ink-soft">
-          {t('inspector.pageBackground')}
-        </h3>
-        {/* the field's keys stay out of the canvas shortcuts */}
-        <div className="flex" onKeyDown={(e) => e.stopPropagation()}>
-          <ColorField
-            key={page.id}
-            label={t('inspector.pageBackground')}
-            value={background}
-            commitPickerOnChange
-            onPickerPreview={(color) => setPreview(color ? { canvasId: canvas.id, pageId: page.id, color } : null)}
-            onCommit={(color) => void paint(color)}
-          />
-        </div>
-      </section>
+      <PanelBody>
+        <section className="border-b border-line-soft px-3 py-2">
+          <h3 className="mb-1.5 flex h-5 items-center text-label font-normal text-ink-soft">
+            {t('inspector.pageBackground')}
+          </h3>
+          {/* the field's keys stay out of the canvas shortcuts */}
+          <div className="flex" onKeyDown={(e) => e.stopPropagation()}>
+            <ColorField
+              key={page.id}
+              label={t('inspector.pageBackground')}
+              value={background}
+              commitPickerOnChange
+              onPickerPreview={(color) => setPreview(color ? { canvasId: canvas.id, pageId: page.id, color } : null)}
+              onCommit={(color) => void paint(color)}
+            />
+          </div>
+        </section>
+        <IntegrationSections slot="pageSection" props={{ canvasId: canvas.id, pageId: page.id }} />
+      </PanelBody>
     </Panel>
   )
 }

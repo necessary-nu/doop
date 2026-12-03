@@ -3,7 +3,9 @@
    command, its name and its chord are written once. The canvas page lends
    the registry what only it holds (its modals and panels) as the host. */
 
-import { t, type PlainMessageKey } from '../i18n'
+import { t, type PlainMessageKey, type Translate } from '../i18n'
+import { clientIntegrations, type ClientIntegration } from '../../integrations'
+import { guarded } from '../integrationGuard'
 import { useStore } from '../store'
 import { currentMe, offersUpgrade } from '../me'
 import { openUpgrade } from '../upgrade'
@@ -126,11 +128,16 @@ export const MENUS: { id: Exclude<MenuId, 'general'>; label: PlainMessageKey }[]
   { id: 'help', label: 'actions.menuHelp' },
 ]
 
+/** A command's name: a key of Doop's catalog, or, for an integration package, which carries its
+ *  own translations, its name in the language in use (`t` is the catalog, for Doop's words). */
+export type ActionLabel = PlainMessageKey | ((t: Translate) => string)
+
 export interface CanvasAction {
   id: string
-  label: PlainMessageKey
+  label: ActionLabel
   menu: MenuId
-  /** rows sharing a section number sit between the same separators */
+  /** rows sharing a section number sit between the same separators; one no built-in uses is a
+   *  group of its own at the menu's end */
   section: number
   /** the first chord bound on this platform is the one menus show */
   keys?: readonly Chord[]
@@ -235,7 +242,7 @@ const code = (c: string, extra: Partial<Chord> = {}): Chord => ({ code: c, ...ex
  *  shows the page the key, so there the action has no chord at all. */
 export const NEW_CANVAS_SHORTCUT: Chord = mod('n')
 
-export const ACTIONS: readonly CanvasAction[] = [
+const ACTIONS: readonly CanvasAction[] = [
   /* ---- the way out, the palette's own line and the agent ---- */
   {
     id: 'go-to-files',
@@ -1184,10 +1191,58 @@ export const ACTIONS: readonly CanvasAction[] = [
   },
 ]
 
+/* An integration's actions under ids of its own, `<integration id>:<action id>`: a built-in's id
+   has no colon and integration ids are unique, so no package takes or shadows another's command
+   (the desktop menu bar and the palette find a command by id). Kept per integration, so each
+   action is the same object on every read. */
+const integrationActions = new WeakMap<ClientIntegration, readonly CanvasAction[]>()
+
+function actionsOf(integration: ClientIntegration): readonly CanvasAction[] {
+  let actions = integrationActions.get(integration)
+  if (!actions) {
+    actions = (integration.actions ?? []).map((action) => integrationAction(integration.id, action))
+    integrationActions.set(integration, actions)
+  }
+  return actions
+}
+
+/* An integration's action under its own id, with its hooks guarded: every command is read
+   together (the palette, the menus, the menu bar's states, the keyboard), so one that throws reads
+   as disabled, unchecked, not run (its key left to the next binding and the browser) or named by
+   its id, and is logged once. The built-ins are called as they are. */
+function integrationAction(integrationId: string, action: CanvasAction): CanvasAction {
+  const id = `${integrationId}:${action.id}`
+  const hook = <T>(name: string, fallback: T, call: () => T) =>
+    guarded(integrationId, `action ${action.id} ${name}`, fallback, call)
+  const { label, enabled, checked, run } = action
+  return {
+    ...action,
+    id,
+    label: typeof label === 'function' ? (translate) => hook('label', id, () => label.call(action, translate)) : label,
+    enabled: enabled && (() => hook('enabled', false, () => enabled.call(action))),
+    checked: checked && (() => hook('checked', false, () => checked.call(action))),
+    run: () => hook('run', false, () => run.call(action)),
+  }
+}
+
+/** Every canvas action, in the order the keyboard tries them and the menus list them: the
+ *  built-ins, then each integration's. A built-in's chord wins over an integration's, being tried
+ *  first. Read it where it is used: integration packages register once every module has loaded
+ *  (src/main.tsx). */
+export function canvasActions(): readonly CanvasAction[] {
+  const added = clientIntegrations().flatMap(actionsOf)
+  return added.length ? [...ACTIONS, ...added] : ACTIONS
+}
+
+/** The action's name in the language `translate` reads. */
+export function actionLabel(action: CanvasAction, translate: Translate): string {
+  return typeof action.label === 'function' ? action.label(translate) : translate(action.label)
+}
+
 /** The action registered under `id`; throws for an id nobody registered,
  *  so a menu naming a command that was renamed fails loudly. */
 export function actionById(id: string): CanvasAction {
-  const action = ACTIONS.find((a) => a.id === id)
+  const action = canvasActions().find((a) => a.id === id)
   if (!action) throw new Error(`No canvas action ${id}`)
   return action
 }
@@ -1218,7 +1273,7 @@ export function takesKey(action: CanvasAction, typing: boolean): boolean {
  *  run now: an open menu still keeps such a chord from the browser (⌘D
  *  bookmarking, ⌘K the search bar) while running nothing. */
 export function isCanvasChord(e: KeyInput, mac = IS_MAC): boolean {
-  return ACTIONS.some((action) => !action.hintOnly && action.keys?.some((chord) => matchesChord(e, chord, mac)))
+  return canvasActions().some((action) => !action.hintOnly && action.keys?.some((chord) => matchesChord(e, chord, mac)))
 }
 
 type KeyEventLike = Pick<
@@ -1232,7 +1287,7 @@ type KeyEventLike = Pick<
  *  found nothing to act on, is left to the next binding and the browser. */
 export function dispatchActionKey(e: KeyEventLike, typing: boolean, mac = IS_MAC): boolean {
   if (!host || host.presenting) return false
-  for (const action of ACTIONS) {
+  for (const action of canvasActions()) {
     if (action.hintOnly) continue
     if (!action.keys?.some((chord) => (!typing || chord.global) && matchesChord(e, chord, mac))) continue
     if (!isEnabled(action)) continue

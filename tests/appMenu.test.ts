@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 vi.mock('../src/lib/posthog', () => ({ posthog: { capture: vi.fn() } }))
 
-const { ACTIONS, MENUS, setActionHost } = await import('../src/lib/actions/registry')
+const { canvasActions, MENUS, setActionHost } = await import('../src/lib/actions/registry')
 const { firstChord } = await import('../src/lib/actions/chords')
 const { hasAppMenu, initAppMenu, nativeAccelerator, nativeMenus, nativeStates, runNativeItem, syncAppMenu } =
   await import('../src/lib/appMenu')
@@ -70,10 +70,12 @@ describe('nativeAccelerator', () => {
   })
 
   it('names every chord a menu row shows on a Mac', () => {
-    const unnamed = ACTIONS.filter((a) => {
-      const chord = firstChord(a.keys, true)
-      return chord && !nativeAccelerator(chord)
-    }).map((a) => a.id)
+    const unnamed = canvasActions()
+      .filter((a) => {
+        const chord = firstChord(a.keys, true)
+        return chord && !nativeAccelerator(chord)
+      })
+      .map((a) => a.id)
     expect(unnamed).toEqual([])
   })
 })
@@ -83,7 +85,11 @@ describe('nativeMenus', () => {
     const menus = nativeMenus()
     expect(menus.map((m) => m.id)).toEqual(MENUS.map((m) => m.id))
     const object = menus.find((m) => m.id === 'object')!
-    const sections = new Set(ACTIONS.filter((a) => a.menu === 'object').map((a) => a.section))
+    const sections = new Set(
+      canvasActions()
+        .filter((a) => a.menu === 'object')
+        .map((a) => a.section),
+    )
     expect(object.items.filter((i) => i === null)).toHaveLength(sections.size - 1)
     expect(object.items[0]).toEqual({
       id: 'frame-selection',
@@ -169,7 +175,7 @@ describe('runNativeItem', () => {
     runNativeItem('shortcuts', true)
     expect(presenting.openShortcuts).not.toHaveBeenCalled()
     /* ⌫ and Esc are the canvas page's own, with rules the registry does not know */
-    const selectNone = ACTIONS.find((a) => a.id === 'select-none')!
+    const selectNone = canvasActions().find((a) => a.id === 'select-none')!
     vi.spyOn(selectNone, 'enabled').mockReturnValue(true)
     const run = vi.spyOn(selectNone, 'run')
     setActionHost(stubHost())
@@ -227,7 +233,7 @@ describe('the shell bridge', () => {
     initAppMenu()
     const [, handler] = listen.mock.calls[0] as [string, (e: { payload: unknown }) => void]
     setActionHost(stubHost())
-    const nextFrame = ACTIONS.find((a) => a.id === 'zoom-next-frame')!
+    const nextFrame = canvasActions().find((a) => a.id === 'zoom-next-frame')!
     const run = vi.spyOn(nextFrame, 'run').mockReturnValue(undefined)
     const comment = document.createElement('textarea')
     document.body.append(comment)

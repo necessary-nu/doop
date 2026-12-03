@@ -3,6 +3,7 @@ import { act, createRef } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { ZoomControls } from '../src/components/ZoomControls'
+import { registerIntegration } from '../src/integrations'
 import { useStore } from '../src/lib/store'
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
@@ -89,4 +90,20 @@ it('switches the comment pins and remembers it', async () => {
   expect(useStore.getState().viewOptions.comments).toBe(false)
   expect(JSON.parse(localStorage.getItem('doop:view-options')!)).toMatchObject({ comments: false })
   useStore.getState().toggleViewOption('comments')
+})
+
+it('switches each integration package’s markers by its name, and remembers it', async () => {
+  registerIntegration({ id: 'planning', name: 'Planning', useMarkers: () => [] })
+  await open()
+  const item = () =>
+    [...document.querySelectorAll('[role="menuitem"]')].find((el) => el.textContent?.endsWith('Planning markers'))
+  expect(item()?.textContent).toBe('Hide Planning markers')
+  await act(async () => {
+    ;(item() as HTMLElement).click()
+  })
+  expect(useStore.getState().viewOptions.hiddenMarkers).toEqual(['planning'])
+  expect(JSON.parse(localStorage.getItem('doop:view-options')!)).toMatchObject({ hiddenMarkers: ['planning'] })
+  await open()
+  expect(item()?.textContent).toBe('Show Planning markers')
+  useStore.getState().toggleMarkers('planning')
 })
