@@ -39,15 +39,19 @@ export async function withArgsCanvases<T>(args: unknown, run: () => T | Promise<
   }
 }
 
+const registered = new WeakMap<McpServer, string[]>()
+
 /** Every tool registered on `server` from here on loads and holds its
- *  canvases. A tool with an input schema is called with (args, extra), one
- *  without with (extra) alone. */
+ *  canvases, and is named by `registeredTools`. A tool with an input schema
+ *  is called with (args, extra), one without with (extra) alone. */
 export function loadToolTargets(server: McpServer): void {
   type Register = typeof server.registerTool
   type Callback = Parameters<Register>[2]
   const register: Register = server.registerTool.bind(server)
-  server.registerTool = ((name: string, config: Parameters<Register>[1], callback: Callback) =>
-    register(name, config, (async (...params: unknown[]) => {
+  const names: string[] = []
+  registered.set(server, names)
+  server.registerTool = ((name: string, config: Parameters<Register>[1], callback: Callback) => {
+    const tool = register(name, config, (async (...params: unknown[]) => {
       const forward = () => (callback as (...forwarded: unknown[]) => unknown)(...params)
       try {
         return await (params.length > 1 ? withArgsCanvases(params[0], forward, name) : forward())
@@ -57,5 +61,13 @@ export function loadToolTargets(server: McpServer): void {
           return { content: [{ type: 'text' as const, text: `Error: ${error.message}` }], isError: true }
         throw error
       }
-    }) as unknown as Callback)) as Register
+    }) as unknown as Callback)
+    names.push(name)
+    return tool
+  }) as Register
+}
+
+/** The names of the tools registered on `server` since `loadToolTargets`, in order. */
+export function registeredTools(server: McpServer): readonly string[] {
+  return registered.get(server) ?? []
 }

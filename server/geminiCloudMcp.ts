@@ -3,6 +3,7 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import { CallToolRequestSchema, ListToolsRequestSchema, type ContentBlock } from '@modelcontextprotocol/sdk/types.js'
 import { geminiCloudRuns, geminiCloudWorkerFor } from './geminiCloudRuns.ts'
+import { listedTool } from './localAgentRuns.ts'
 import { store } from './store.ts'
 import { canEditCanvas } from './access.ts'
 import { isBanned } from './auth.ts'
@@ -27,11 +28,7 @@ export async function handleGeminiCloudMcp(req: Request<{ id: string }>, res: Re
   }
   const server = new Server({ name: 'doop', version: '1.0.0' }, { capabilities: { tools: {} } })
   server.setRequestHandler(ListToolsRequestSchema, () => ({
-    tools: run.request.tools.map((tool) => ({
-      name: tool.name,
-      description: tool.description,
-      inputSchema: tool.input_schema,
-    })),
+    tools: run.request.tools.map(listedTool),
   }))
   server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
     const result = await geminiCloudRuns.execute(id, token, params.name, params.arguments ?? {}, canExecute)

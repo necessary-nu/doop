@@ -1,12 +1,27 @@
 import { randomBytes, randomUUID } from 'node:crypto'
 import type Anthropic from '@anthropic-ai/sdk'
+import type { ToolAnnotations } from '@modelcontextprotocol/sdk/types.js'
 import type { LocalAgentJob, LocalAgentPreference, LocalAgentResult } from '../shared/localAgent.ts'
+
+/** A tool as a harness lists it over MCP, which carries a title and annotations where a model API takes neither. */
+export type HarnessTool = Anthropic.Tool & { title?: string; annotations?: ToolAnnotations }
+
+/** A harness's tool as its MCP server lists it (server/localAgent.ts, server/geminiCloudMcp.ts). */
+export function listedTool({ name, title, description, input_schema, annotations }: HarnessTool) {
+  return {
+    name,
+    ...(title ? { title } : {}),
+    description,
+    inputSchema: input_schema,
+    ...(annotations ? { annotations } : {}),
+  }
+}
 
 export interface LocalHarnessRequest {
   canvasId: string
   prompt: string
   system: string
-  tools: Anthropic.Tool[]
+  tools: HarnessTool[]
   maxTurns: number
   /** Stops this canvas run without canceling other work for the account. */
   isCanceled?: () => boolean

@@ -1,4 +1,6 @@
+import type Anthropic from '@anthropic-ai/sdk'
 import { z } from 'zod'
+import { zodToJsonSchema } from 'zod-to-json-schema'
 import { AGENT_IDEA_CATEGORIES, AGENT_ISSUE_CATEGORIES, MAX_AGENT_FEEDBACK_CHARS } from '../shared/agentFeedback.ts'
 import { MAX_DECISION_CHARS } from '../shared/designDecisions.ts'
 import { MAX_TOKEN_DESCRIPTION, TOKEN_TYPES } from '../shared/designTokens.ts'
@@ -16,7 +18,9 @@ import { IMAGE_ASPECTS, IMAGE_QUALITIES } from './imageGen.ts'
  * agent_name); the Doop Agent sends the same shape as JSON Schema (`SHARED_PARAMETERS` in resident.ts), with its
  * own wording only where a run gives a parameter another meaning (a page from its page list, not get_canvas).
  * Tool descriptions stay with each surface. The component tools keep their shapes beside their handlers
- * (componentTools.ts); tests/agentToolParity.test.ts holds both surfaces to these.
+ * (componentTools.ts); tests/agentToolParity.test.ts holds both surfaces to these. How a run is shown a tool's
+ * parameters and has its calls checked against them (`jsonSchemaOf`, `checkedCall`) is here too, for Doop's tools and
+ * the integrations' alike (server/residentIntegrationTools.ts).
  */
 
 const pageId = (description: string) => z.string().optional().describe(description)
@@ -287,3 +291,30 @@ export const TOOL_SHAPES = {
 } satisfies Record<string, z.ZodRawShape>
 
 export type SharedToolName = keyof typeof TOOL_SHAPES
+
+/** Parameters as a Doop Agent's model reads them: JSON Schema, converted with the options the MCP SDK converts with. */
+export function jsonSchemaOf(parameters: z.AnyZodObject): Anthropic.Tool['input_schema'] {
+  return zodToJsonSchema(parameters, { strictUnions: true, pipeStrategy: 'input' }) as Anthropic.Tool['input_schema']
+}
+
+/**
+ * A Doop Agent's call checked against `parameters`, as an MCP call is before its handler runs: refused with what is
+ * wrong, or handed on as the check made it (text trimmed, defaults filled in). An optional parameter given as null
+ * counts as not given: models send null for what they leave out.
+ */
+export function checkedCall(
+  name: string,
+  parameters: z.AnyZodObject,
+  given: Record<string, unknown>,
+): { ok: true; input: Record<string, unknown> } | { ok: false; error: string } {
+  const shape: z.ZodRawShape = parameters.shape
+  const input = { ...given }
+  for (const [key, value] of Object.entries(input)) {
+    const field = shape[key]
+    if (value === null && field?.isOptional() && !field.isNullable()) delete input[key]
+  }
+  const checked = parameters.safeParse(input)
+  if (checked.success) return { ok: true, input: checked.data }
+  const issues = checked.error.issues.map((issue) => `${issue.path.join('.') || 'input'}: ${issue.message}`)
+  return { ok: false, error: `Invalid arguments for ${name}: ${issues.join('; ')}` }
+}
