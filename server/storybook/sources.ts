@@ -1,7 +1,7 @@
 import { and, desc, eq } from 'drizzle-orm'
 import { nanoid } from 'nanoid'
 import { db } from '../db/index.ts'
-import { storybookSources } from '../db/schema.ts'
+import { storybookSources } from './schema.ts'
 import type { StorybookRunResult, StorybookSourceComponent, StorybookSourceView } from '../../shared/storybookSource.ts'
 
 /**
@@ -107,4 +107,9 @@ export async function deleteSource(canvasId: string, id: string): Promise<boolea
     .where(and(eq(storybookSources.canvasId, canvasId), eq(storybookSources.id, id)))
     .returning({ id: storybookSources.id })
   return deleted.length > 0
+}
+
+/** Every Storybook of a canvas that was deleted. */
+export async function dropSources(canvasId: string): Promise<void> {
+  await db.delete(storybookSources).where(eq(storybookSources.canvasId, canvasId))
 }

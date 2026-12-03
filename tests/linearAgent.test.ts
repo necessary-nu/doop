@@ -6,7 +6,8 @@ import type { drizzle as pgliteDrizzle } from 'drizzle-orm/pglite'
 import express from 'express'
 import type { Server } from 'node:http'
 import { db } from '../server/db/index.ts'
-import { linearInstallations, linearOAuthStates, linearSessions, tasks, canvases } from '../server/db/schema.ts'
+import { tasks, canvases } from '../server/db/schema.ts'
+import { linearInstallations, linearOAuthStates, linearSessions } from '../server/linear/schema.ts'
 import { agentToken, finishInstall, startInstall } from '../server/linear/oauth.ts'
 import {
   cancelSessions,

@@ -4,7 +4,7 @@ import express from 'express'
 import { z } from 'zod'
 import { eq } from 'drizzle-orm'
 import { db } from '../db/index.ts'
-import { linearInstallations } from '../db/schema.ts'
+import { linearInstallations } from './schema.ts'
 import { disconnectAgent, receiveSession, sessionEvent, wakeLinear } from './jobs.ts'
 
 export function validSignature(raw: Buffer, signature: string, secret: string): boolean {

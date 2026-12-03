@@ -60,6 +60,7 @@ vi.mock('../server/storybook/sources.ts', () => {
       Object.assign(sources.get(id)!, update, result ? { lastResult: result } : {})
     },
     deleteSource: async () => true,
+    dropSources: async () => {},
   }
 })
 

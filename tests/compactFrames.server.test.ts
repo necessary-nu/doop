@@ -1,5 +1,3 @@
-import { spawnSync } from 'node:child_process'
-import path from 'node:path'
 import sharp from 'sharp'
 import WebSocket from 'ws'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
@@ -8,6 +6,7 @@ import { withDefaultHeaders } from '../server/defaultHeaders.ts'
 import { findBrowserPath } from '../server/screenshot.ts'
 import type { Canvas, Frame, ServerMessage, WireFrame } from '../shared/types.ts'
 import { Client, startServer, type Server } from './harness.ts'
+import { sql, type Statement } from './stoppedDatabase.ts'
 import { DOOP_ATTR } from '../shared/doopAttrs.ts'
 
 /**
@@ -28,30 +27,6 @@ const page = (label: string) =>
   `<!doctype html><html><head><style>body{margin:0}</style></head><body><doop-use component="Badge" label="${label}"></doop-use><p>below</p></body></html>`
 
 const LOST_USE_ATTR = 'data-doop-lost-use'
-
-type Statement = [sql: string, params?: unknown[]]
-
-const QUERY = `
-import { PGlite } from '@electric-sql/pglite'
-const [dir, statements] = process.argv.slice(1)
-const db = new PGlite(dir)
-const results = []
-for (const [sql, params] of JSON.parse(statements)) results.push((await db.query(sql, params ?? [])).rows)
-await db.close()
-process.stdout.write(JSON.stringify(results))
-`
-
-/** Run statements on a stopped server's database, in a process of their own (the embedded
- *  database keeps its files open for the life of the process that opened it). */
-function sql(dataDir: string, statements: Statement[]): Record<string, unknown>[][] {
-  const ran = spawnSync(
-    process.execPath,
-    ['--input-type=module', '-e', QUERY, path.join(dataDir, 'data', 'pg'), JSON.stringify(statements)],
-    { cwd: process.cwd(), encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 },
-  )
-  if (ran.status !== 0) throw new Error(`database query failed: ${ran.stderr}`)
-  return JSON.parse(ran.stdout) as Record<string, unknown>[][]
-}
 
 interface Rows {
   frames: Map<string, { html: string; updatedAt: number }>

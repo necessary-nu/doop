@@ -41,6 +41,26 @@ const PROBES: [string, string, number][] = [
   ['src/lib/leak.jsx', "import { env } from '../../server/env.ts'", 1],
   ['server/view.tsx', "import { cn } from '../src/lib/utils.ts'", 1],
   ['server/ok.ts', "import { store } from './store.ts'\nimport { x } from '../shared/types.ts'", 0],
+  /* the core reaches a built-in integration only through the registry, server/extensions.ts */
+  ['server/core.ts', "import { disconnectAgent } from './slack/jobs.ts'", 1],
+  ['server/db/lazy.ts', "export const load = () => import('../linear/jobs.ts')", 1],
+  ['server/coreTypes.ts', "import type { StorybookSource } from './storybook/sources.ts'", 1],
+  ['shared/builtin.ts', "import { sourcesOf } from '../server/storybook/sources.ts'", 1],
+  ['src/lib/builtin.ts', "import { LinearError } from '../../server/linear/client.ts'", 1],
+  ['server/extensions.ts', "import { linearExtension } from './linear/extension.ts'", 0],
+  [
+    'server/linear/ok.ts',
+    "import { store } from '../store.ts'\nimport { SlackError } from '../slack/client.ts'\nimport { x } from '../../shared/types.ts'",
+    0,
+  ],
+  ['server/slack/src.ts', "import { cn } from '../../src/lib/utils.ts'", 1],
+  /* nor names their tables, which their own schema files define */
+  ['server/slack/schema.ts', "export const slackSessions = pgTable(\n  'slack_sessions',\n  {},\n)", 0],
+  ['server/storybook/schema.ts', "export const storybookSources = pgTable('storybook_sources', {})", 0],
+  ['server/rawSql.ts', 'export const drop = (id: string) => sql`DELETE FROM slack_sessions WHERE id = ${id}`', 1],
+  ['shared/tableName.ts', "export const table = 'storybook_sources'", 1],
+  ['server/slack/jobs.ts', 'export const due = sql`SELECT * FROM slack_sessions`', 0],
+  ['server/otherTable.ts', "export const table = 'slack_sessions_archive'", 0],
   /* the rule leaves every other folder alone */
   ['scripts/tool.ts', "import { db } from '../server/db/index.ts'", 0],
 ]
@@ -107,6 +127,15 @@ describe('layer-boundary lint rule', () => {
   it('says which boundary was crossed and what to do instead', () => {
     expect(diagnostics.find((d) => d.filename === 'server/src.ts')?.message).toBe(
       "'../src/lib/utils.ts' crosses from server/ into src/ (the browser app). server/ does not import the browser app. Move what both sides need into shared/.",
+    )
+  })
+
+  it('says how the core reaches a built-in integration instead', () => {
+    expect(diagnostics.find((d) => d.filename === 'server/core.ts')?.message).toBe(
+      "'./slack/jobs.ts' crosses from server/ into server/slack/, a built-in integration's own folder. The core reaches a built-in integration only through the registry in server/extensions.ts, as it reaches a package: give ServerExtension a hook.",
+    )
+    expect(diagnostics.find((d) => d.filename === 'shared/tableName.ts')?.message).toBe(
+      "This names storybook_sources, a table of the built-in integration in server/storybook/. The core reaches an integration's data only through the hooks in server/extensions.ts.",
     )
   })
 

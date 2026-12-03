@@ -1047,7 +1047,19 @@ async function syncAssetRefs(frame: Pick<Frame, 'id' | 'canvasId'>, html: string
   }
 }
 
-export function deleteCanvas(canvasId: string) {
+/* What is kept about a canvas outside the core's tables (an integration's own rows) is deleted
+   by its keeper: the server hands over who they are at boot (server/index.ts), asked again on
+   every deletion. Each runs as a write of its own, so one failing does not stop the others. */
+let canvasDeleters: () => ((canvasId: string) => unknown)[] = () => []
+
+export function deleteCanvasesThrough(deleters: () => ((canvasId: string) => unknown)[]) {
+  canvasDeleters = deleters
+}
+
+/** Delete a canvas's rows; `frameIds` are its frames, whose writes still waiting are dropped first. */
+export function deleteCanvas(canvasId: string, frameIds: readonly string[] = []) {
+  for (const frameId of frameIds) dropFrameWrite(frameId)
+  for (const deleter of canvasDeleters()) swallow(Promise.resolve(canvasId).then(deleter))
   /* refs must go before the frames rows the subquery reads */
   swallow(
     db
@@ -1079,7 +1091,6 @@ export function deleteCanvas(canvasId: string) {
       for (const key of revisionsFiled.keys()) if (key.startsWith(prefix)) revisionsFiled.delete(key)
     }),
   )
-  swallow(db.delete(t.storybookSources).where(eq(t.storybookSources.canvasId, canvasId)))
   swallow(db.delete(t.libraryComponents).where(eq(t.libraryComponents.canvasId, canvasId)))
   swallow(db.delete(t.guidelineVersions).where(eq(t.guidelineVersions.canvasId, canvasId)))
   swallow(
@@ -1097,13 +1108,19 @@ export function deleteCanvas(canvasId: string) {
   swallow(db.delete(t.canvases).where(eq(t.canvases.id, canvasId)))
 }
 
-export function deleteFrame(frameId: string) {
+/* a frame that is going: the write its debounce holds (of the frame object itself, so it would
+   land whatever the store has since) must not put its row back */
+function dropFrameWrite(frameId: string) {
   dirtyFrames.delete(frameId)
   const timer = frameTimers.get(frameId)
   if (timer) {
     clearTimeout(timer)
     frameTimers.delete(frameId)
   }
+}
+
+export function deleteFrame(frameId: string) {
+  dropFrameWrite(frameId)
   swallow(db.delete(t.frames).where(eq(t.frames.id, frameId)))
   swallow(db.delete(t.assetRefs).where(eq(t.assetRefs.frameId, frameId)))
   queueVersionWrite(frameId, versionWrites.get(frameId)?.canvasId ?? '', () =>

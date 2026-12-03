@@ -1,18 +1,13 @@
 import { getTableColumns, getTableName, isNotNull, sql } from 'drizzle-orm'
 import type { AnyPgColumn, PgTable } from 'drizzle-orm/pg-core'
 import type { Db } from './db/index.ts'
-import {
-  githubConnections,
-  integrations,
-  linearInstallations,
-  modelAccounts,
-  slackInstallations,
-  webhooks,
-} from './db/schema.ts'
+import { githubConnections, integrations, modelAccounts, webhooks } from './db/schema.ts'
+import { extensions, type SealedColumns } from './extensions.ts'
 import { needsReseal, open } from './secretBox.ts'
 
-/** Every sealed column (`sealedText` in server/db/schema.ts), with its table's key. */
-const SEALED: { table: PgTable; key: AnyPgColumn; columns: AnyPgColumn[] }[] = [
+/** The core's sealed columns (`sealedText` in server/db/schema.ts), with their table's key; each
+ *  integration lists its own (`sealedColumns`). */
+const SEALED: SealedColumns[] = [
   {
     table: modelAccounts,
     key: modelAccounts.userId,
@@ -21,12 +16,6 @@ const SEALED: { table: PgTable; key: AnyPgColumn; columns: AnyPgColumn[] }[] = [
   { table: integrations, key: integrations.id, columns: [integrations.accessToken] },
   { table: githubConnections, key: githubConnections.id, columns: [githubConnections.token] },
   { table: webhooks, key: webhooks.id, columns: [webhooks.secret] },
-  {
-    table: linearInstallations,
-    key: linearInstallations.organizationId,
-    columns: [linearInstallations.accessToken, linearInstallations.refreshToken],
-  },
-  { table: slackInstallations, key: slackInstallations.teamId, columns: [slackInstallations.botToken] },
 ]
 
 /** The table's property name for a column, which is what `.set()` is keyed by. */
@@ -47,7 +36,8 @@ function propertyOf(table: PgTable, column: AnyPgColumn): string {
 export async function resealSecrets(db: Db): Promise<{ resealed: number; failed: number }> {
   let resealed = 0
   let failed = 0
-  for (const { table, key, columns } of SEALED) {
+  const sealed = [...SEALED, ...extensions.flatMap((extension) => extension.sealedColumns ?? [])]
+  for (const { table, key, columns } of sealed) {
     for (const column of columns) {
       const property = propertyOf(table, column)
       const rows = await db

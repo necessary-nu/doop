@@ -37,8 +37,8 @@ vi.mock('../server/workspaces.ts', () => ({
   workspaceIdsFor: (userId: string) => [...rig.workspaces].filter(([, m]) => m.has(userId)).map(([id]) => id),
   removeMember: (workspaceId: string, userId: string) => rig.workspaces.get(workspaceId)?.delete(userId) ?? false,
 }))
-vi.mock('../server/slack/jobs.ts', () => ({ disconnectAgent: vi.fn() }))
-vi.mock('../server/linear/jobs.ts', () => ({ disconnectAgent: vi.fn() }))
+vi.mock('../server/slack/jobs.ts', () => ({ disconnectAgent: vi.fn(), startSlackWorker: vi.fn() }))
+vi.mock('../server/linear/jobs.ts', () => ({ disconnectAgent: vi.fn(), startLinearWorker: vi.fn() }))
 import { store } from '../server/store.ts'
 import { purgeUserData } from '../server/accountDeletion.ts'
 import { disconnectAgent as disconnectSlack } from '../server/slack/jobs.ts'

@@ -2,21 +2,31 @@ import express from 'express'
 import { z } from 'zod'
 import type { ServerExtension } from '../extensions.ts'
 import { connect, connectionStatus, disconnect, getConnection } from './connection.ts'
-import { agentEnabled, agentToken, finishInstall, getInstallation, startInstall } from './oauth.ts'
+import { agentEnabled, agentToken, dropOAuthStates, finishInstall, getInstallation, startInstall } from './oauth.ts'
 import { disconnectAgent, startLinearWorker } from './jobs.ts'
+import { linearInstallations } from './schema.ts'
 import { linearWebhookRouter } from './webhook.ts'
 import { getIssue, LinearError, listIssues, listIssuesInput } from './client.ts'
-import { automationTeams, createAutomationIssue } from './automation.ts'
+import { automationTeams, createAutomationIssue, linearAutomationStep } from './automation.ts'
 import { AutomationPullError } from '../extensions.ts'
 
 export const linearExtension: ServerExtension = {
   id: 'linear',
-  runAutomationAction: (step, ctx) => {
-    if (step.type !== 'linear') throw new Error('Expected a Linear step')
-    return createAutomationIssue(step, ctx.ownerId, ctx.context)
-  },
+  automationStep: linearAutomationStep,
+  runAutomationAction: (step, ctx) => createAutomationIssue(step, ctx.ownerId, ctx.context),
   webhookRouter: linearWebhookRouter,
   startWorker: startLinearWorker,
+  onUserDeleted: async (userId) => {
+    await disconnectAgent(userId)
+    await dropOAuthStates(userId)
+  },
+  sealedColumns: [
+    {
+      table: linearInstallations,
+      key: linearInstallations.organizationId,
+      columns: [linearInstallations.accessToken, linearInstallations.refreshToken],
+    },
+  ],
   connectionStatus: async (userId) => {
     const [personal, agent] = await Promise.all([connectionStatus(userId), getInstallation(userId)])
     return {
