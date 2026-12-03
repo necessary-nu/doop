@@ -6,5 +6,5 @@ import { store } from '../server/store.ts'
  *  (server/frameCompose.ts). What a test of how a frame looks reads. */
 export function renderedHtml(frameId: string): string {
   const frame = store.getFrame(frameId)!
-  return composedHtml(frame.canvasId, frame.html)
+  return composedHtml(frame, frame.html)
 }

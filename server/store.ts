@@ -18,8 +18,10 @@ import { htmlLoaded, setHtml, setHtmlMissHandler, unloadHtml, withHtml } from '.
 import { afterCommit, inTransaction, recordUndo, requireBoundary } from './journal.ts'
 import { needsWaking, placeheldHtml, wakingHtml, type WakeReport } from './frameRest.ts'
 import { forgetCounts } from './componentUsage.ts'
+import { HookTimeoutError, withinHookBound } from './integrationHooks.ts'
 import { runOperation } from './workBudget.ts'
 import type { DesignToken } from '../shared/designTokens.ts'
+import type { ServerExtension } from './extensions.ts'
 import type {
   Canvas,
   CanvasGuide,
@@ -37,6 +39,11 @@ type PageScope = { pages: readonly string[]; frames: readonly string[] }
 
 /** What `store.hold` keeps in memory: the whole canvas, or a scope's pages. */
 export type HoldScope = 'all' | PageScope
+
+/** An integration that keeps data of its own beside the frame HTML of a page (what its
+ *  `compose` reads): a load waits for its `loadPages`, and its `evictPages` hears of the pages
+ *  that leave memory. */
+type PageDataKeeper = Pick<ServerExtension, 'id' | 'loadPages' | 'evictPages'>
 
 /** reads a load makes at most while frames keep moving onto its pages */
 const MAX_LOAD_PASSES = 3
@@ -59,7 +66,19 @@ type PageCopy = {
   pages: CanvasPageInfo[]
   frames: Frame[]
   guides: CanvasGuide[]
+  /** each new frame's id, to the id of the frame it copies */
+  copiedFrom: ReadonlyMap<string, string>
 }
+
+/** A canvas copied (store.duplicateCanvas): the new canvas, and each new frame's id to the id of
+ *  the frame it copies. */
+type CanvasCopy = {
+  canvas: Canvas
+  copiedFrom: ReadonlyMap<string, string>
+}
+
+/** Each copy's id, to its source's: `frameIds` read the other way round. */
+const sourcesOf = (frameIds: ReadonlyMap<string, string>) => new Map([...frameIds].map(([from, to]) => [to, from]))
 
 const names = (pages: CanvasPageInfo[]) => pages.map((page) => page.name)
 
@@ -115,7 +134,8 @@ class Store {
   private frameIndex = new Map<string, string>() // frameId -> canvasId
   /** the page copy in flight per canvas, so the next one waits for it */
   private pageCopies = new Map<string, Promise<unknown>>()
-  /** canvases with frame HTML in memory -> each page read -> when it was last used */
+  /** canvases with frame HTML in memory -> each page read -> when it was last used. A render of
+   *  one frame counts its page too, for what the integrations read for it (`renderableFrame`). */
   private pagesUsed = new Map<string, Map<string, number>>()
   /** frames whose HTML is being read -> that read, so a second load waits for it */
   private reading = new Map<string, Promise<void>>()
@@ -128,6 +148,9 @@ class Store {
   private inUse: (canvasId: string) => boolean | ReadonlySet<string> = () => false
   /** told when a page's frame HTML leaves memory (wired by index.ts: the room) */
   private pageDropped: (canvasId: string, pageId: string) => void = () => {}
+  /** the integrations, read at each load and eviction (wired by index.ts: server/extensions.ts
+   *  imports much of the core) */
+  private pageDataKeepers: () => readonly PageDataKeeper[] = () => []
 
   /** Put these fields of the canvas back if the transaction is undone. `deep` for the ones
    *  whose items are changed in place (tokens, guideline docs). */
@@ -218,9 +241,15 @@ class Store {
     pageIds: readonly string[] | 'all',
     frameIds: readonly string[] = [],
   ): Promise<Canvas | undefined> {
-    if (!this.canvases.has(canvasId)) return undefined
-    this.loads.set(canvasId, (this.loads.get(canvasId) ?? 0) + 1)
-    try {
+    const loading = this.canvases.get(canvasId)
+    if (!loading) return undefined
+    return this.whileLoading(canvasId, async () => {
+      /* beside the HTML: what an integration composes into these frames (never rejects) */
+      const pageData = this.loadPageData(
+        canvasId,
+        pageIds === 'all' ? canvasPages(loading).map((page) => page.id) : pageIds,
+        frameIds,
+      )
       /* a frame moved onto these pages while their HTML was read is read in turn */
       for (let pass = 0; pass < MAX_LOAD_PASSES; pass++) {
         const canvas = this.canvases.get(canvasId)
@@ -232,15 +261,43 @@ class Store {
           missing.map((frame) => frame.id),
         )
       }
+      await pageData
       const canvas = this.canvases.get(canvasId)
       if (!canvas) return undefined
       this.touchPages(canvasId, this.pagesOf(canvas, pageIds, frameIds))
       return canvas
+    })
+  }
+
+  /** `work`, counted as a load of the canvas for its length: no sweep drops a page of it meanwhile. */
+  private async whileLoading<T>(canvasId: string, work: () => Promise<T>): Promise<T> {
+    this.loads.set(canvasId, (this.loads.get(canvasId) ?? 0) + 1)
+    try {
+      return await work()
     } finally {
       const left = (this.loads.get(canvasId) ?? 1) - 1
       if (left > 0) this.loads.set(canvasId, left)
       else this.loads.delete(canvasId)
     }
+  }
+
+  /** Every integration's `loadPages` for these pages and frames, at once. One that fails, or has
+   *  not answered within DOOP_INTEGRATIONS_HOOK_MS, is logged and the load goes on without it:
+   *  composing tolerates data that is not there, and one that hangs would otherwise hold every
+   *  load of the canvas, and keep it from ever being dropped. */
+  private async loadPageData(canvasId: string, pageIds: readonly string[], frameIds: readonly string[]) {
+    const keepers = this.pageDataKeepers().filter((keeper) => keeper.loadPages)
+    await Promise.all(
+      keepers.map(async (keeper) => {
+        try {
+          await withinHookBound(keeper.loadPages!(canvasId, pageIds, frameIds), 'loadPages')
+        } catch (error) {
+          if (error instanceof HookTimeoutError)
+            console.error(`[integrations] ${keeper.id} loadPages timed out on canvas ${canvasId}: ${error.message}`)
+          else console.error(`[integrations] ${keeper.id} could not load pages of ${canvasId}:`, error)
+        }
+      }),
+    )
   }
 
   /** What a write to these frames may read: their pages, and every component
@@ -458,6 +515,10 @@ class Store {
     this.pageDropped = listener
   }
 
+  keepPageDataThrough(keepers: () => readonly PageDataKeeper[]) {
+    this.pageDataKeepers = keepers
+  }
+
   /** Every frame of the canvas has its HTML in memory. */
   isLoaded(canvasId: string): boolean {
     const canvas = this.canvases.get(canvasId)
@@ -499,7 +560,7 @@ class Store {
       if (!used.has(pageId) && htmlLoaded(frame)) used.set(pageId, now)
     }
     const pinned = this.pinnedPages(canvas)
-    let dropped = 0
+    const dropped: string[] = []
     for (const [pageId, usedAt] of used) {
       /* in use counts as used: the idle wait starts when the last one leaves */
       if (pinned === true || pinned.has(pageId)) {
@@ -508,11 +569,28 @@ class Store {
       }
       if (!idle(usedAt) || !this.dropPage(canvas, pageId)) continue
       used.delete(pageId)
-      dropped++
+      dropped.push(pageId)
       this.pageDropped(canvasId, pageId)
     }
     if (!used.size) this.pagesUsed.delete(canvasId)
-    return dropped
+    if (dropped.length) this.evictPageData(canvasId, dropped)
+    return dropped.length
+  }
+
+  /** Every integration's `evictPages` for the pages a sweep dropped. Not waited for: a sweep holds
+   *  nothing up. One that throws, or answers a promise that fails or has not settled within
+   *  DOOP_INTEGRATIONS_HOOK_MS, is logged. */
+  private evictPageData(canvasId: string, pageIds: readonly string[]) {
+    for (const keeper of this.pageDataKeepers()) {
+      if (!keeper.evictPages) continue
+      const failed = (error: unknown) =>
+        console.error(`[integrations] ${keeper.id} could not let go of pages of ${canvasId}:`, error)
+      try {
+        void withinHookBound(keeper.evictPages(canvasId, pageIds), 'evictPages').catch(failed)
+      } catch (error) {
+        failed(error)
+      }
+    }
   }
 
   /** Unload one page's frame HTML, unless a frame on it waits on a write; true if it was dropped. */
@@ -533,6 +611,16 @@ class Store {
    *  thumbnail never pulls a whole page into memory. A copy, so a page
    *  dropped while the render waits for a slot cannot take the html away. */
   async renderableFrame(frameId: string): Promise<Frame | undefined> {
+    const canvasId = this.frameIndex.get(frameId)
+    if (!canvasId) return undefined
+    /* what an integration composes into it, read as a load naming the frame reads it: no sweep
+       drops the canvas meanwhile, and the frame's page counts as used, so that data goes with
+       the page once it is idle (`evictPages`) even when the page's HTML never came into memory */
+    await this.whileLoading(canvasId, async () => {
+      await this.loadPageData(canvasId, [], [frameId])
+      const canvas = this.canvases.get(canvasId)
+      if (canvas) this.touchPages(canvasId, this.pagesOf(canvas, [], [frameId]))
+    })
     const frame = this.getFrame(frameId)
     if (!frame) return undefined
     if (htmlLoaded(frame)) return withHtml(frame, frame.html)
@@ -669,7 +757,7 @@ class Store {
     ownerId: string,
     by: string,
     options: { name?: string; dropDemo?: boolean; workspaceId?: string } = {},
-  ): Promise<Canvas | undefined> {
+  ): Promise<CanvasCopy | undefined> {
     const source = await this.load(id)
     if (!source) return undefined
     const now = Date.now()
@@ -733,7 +821,7 @@ class Store {
       canvasPages(canvas).map((page) => page.id),
     )
     for (const frame of frames) this.frameIndex.set(frame.id, canvas.id)
-    return canvas
+    return { canvas, copiedFrom: sourcesOf(frameIds) }
   }
 
   /** Copy a page and every frame on it (same names, geometry and html under
@@ -816,7 +904,7 @@ class Store {
     if (guides.length) canvas.guides = [...(canvas.guides ?? []), ...guides]
     canvas.updatedAt = Math.max(canvas.updatedAt, now)
     if (!samePages(canvas.pages, next) || copied) persist.saveCanvas(canvas)
-    return { source, page, pages: canvas.pages, frames, guides }
+    return { source, page, pages: canvas.pages, frames, guides, copiedFrom: sourcesOf(frameIds) }
   }
 
   /** Replace the page list. Returns the saved pages (flow starts kept) and
@@ -945,7 +1033,11 @@ class Store {
       if (used) this.pagesUsed.set(id, used)
     })
     afterCommit(() => {
-      if (!this.canvases.has(id)) persist.deleteCanvas(id)
+      if (!this.canvases.has(id))
+        persist.deleteCanvas(
+          id,
+          c.frames.map((f) => f.id),
+        )
     })
     return c
   }

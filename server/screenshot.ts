@@ -180,7 +180,7 @@ export async function loadFramePage(frame: Frame, options?: PageOptions): Promis
  *  every server render, inspection and export passes (server/frameCompose.ts). */
 function renderDocument(frame: Frame): string {
   if (!frame.html) return '<!doctype html><html><body></body></html>'
-  return isWholeDocument(frame) ? frame.html : composedHtml(frame.canvasId, frame.html)
+  return isWholeDocument(frame) ? frame.html : composedHtml(frame, frame.html)
 }
 
 /** A viewport of the frame's design px, whole and at least 1 each way. */

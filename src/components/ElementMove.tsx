@@ -87,9 +87,12 @@ export interface ElementMoveHit {
 export function useElementMove(frame: Frame, layoutZoom: number) {
   const t = useT()
   const [preview, setPreview] = useState<Preview | null>(null)
-  /* a document of its own: the canvas's token values and component styles go in */
+  /* a document of its own: the canvas's token values and component styles, and the integrations' parts, go in */
   const previewHtml = preview?.html
-  const previewDocument = useMemo(() => (previewHtml ? composeFrame(previewHtml) : ''), [previewHtml])
+  const previewDocument = useMemo(
+    () => (previewHtml ? composeFrame(previewHtml, frame.id) : ''),
+    [previewHtml, frame.id],
+  )
   const [originCopies, setOriginCopies] = useState<OriginCopies | null>(null)
   /* the gesture under way: its element's outline, grips and size badge stay
      hidden until it lands, so only the element itself shows */
@@ -311,7 +314,7 @@ export function useElementMove(frame: Frame, layoutZoom: number) {
         setOriginCopies({
           owner,
           world: world!,
-          items: [{ rect: bounds!, document: composeFrame(doc) }, ...followerOrigins],
+          items: [{ rect: bounds!, document: composeFrame(doc, frame.id) }, ...followerOrigins],
         })
       } else if (!want && dupOverlay) {
         dupOverlay = false
@@ -327,7 +330,7 @@ export function useElementMove(frame: Frame, layoutZoom: number) {
             ? [
                 {
                   rect: { ...info.rect, x: frame.x + info.rect.x, y: frame.y + info.rect.y },
-                  document: composeFrame(doc),
+                  document: composeFrame(doc, frame.id),
                 },
               ]
             : []

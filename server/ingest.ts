@@ -351,7 +351,7 @@ export async function handleIngest(req: express.Request, res: express.Response) 
     }
     /* by source: what the canvas supplies to the frame (token values, under the older
        storage form) is not the app's content */
-    if (sourceHtml(canvas.id, existing.html) === sourceHtml(canvas.id, wrapped)) {
+    if (sourceHtml(existing, existing.html) === sourceHtml(existing, wrapped)) {
       /* content matches, but this capture may still carry fresher hotspots —
          e.g. the first upload from a snippet version that reports links */
       await saveLinks(key.id, page, links)

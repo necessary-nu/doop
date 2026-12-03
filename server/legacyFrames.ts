@@ -4,17 +4,19 @@ import type { DesignToken } from '../shared/designTokens.ts'
 import { composeFrame, type ComposeOptions } from '../shared/frameCompose.ts'
 import type { Canvas, Frame, WireFrame } from '../shared/types.ts'
 import { carriesHtml, htmlLoaded, withHtml } from './frameHtml.ts'
-import { resourcesOf } from './frameCompose.ts'
+import { resourcesOf, withIntegrations } from './frameCompose.ts'
 import { DOOP_ATTR } from '../shared/doopAttrs.ts'
 
 /**
  * Frames for connections that cannot compose (the native apps, a tab on an older
  * bundle): they render exactly the HTML they are sent, so each frame goes to them
  * composed, and goes again when the canvas's tokens or a component's rules change
- * what was composed into it. What a connection was last sent is remembered per
- * frame as a short key of `composeFrame(...).shared` (what the canvas supplied),
- * never the document. Only frames a change can reach are composed, once each
- * however many such connections are in the room.
+ * what was composed into it, or an integration restyles it (`doop.restyle`). What a
+ * connection was last sent is remembered per frame as a short key of
+ * `composeFrame(...).shared` (what the canvas supplied), never the document; for a
+ * frame an integration composes into, the key covers the whole document. Only frames
+ * a change can reach are composed, once each however many such connections are in
+ * the room.
  */
 
 /** frame id → the key of what the canvas supplied to the document last sent */
@@ -36,9 +38,11 @@ export function legacyFrame<F extends WireFrame>(
   if (!canvas || !carriesHtml(frame)) return { frame, key: '' }
   const source = frame.html as string
   const composed = composeFrame(source, resourcesOf(canvas), options)
+  const html = withIntegrations(frame, composed.html, options)
   return {
-    frame: composed.html === source ? frame : (withHtml(frame as unknown as Frame, composed.html) as unknown as F),
-    key: keyOf(composed.shared),
+    frame: html === source ? frame : (withHtml(frame as unknown as Frame, html) as unknown as F),
+    /* what an integration put in follows its own data, which no key of the canvas's tells */
+    key: keyOf(html === composed.html ? composed.shared : `${composed.shared}\u0000${html}`),
   }
 }
 
@@ -88,7 +92,9 @@ function changedTokens(canvas: Canvas): ReadonlySet<string> | 'all' {
   return changed
 }
 
-export type SharedChange = { tokens: true } | { componentId: string }
+/** What changed the frames' composed documents without a write: the canvas's tokens, a component's
+ *  rules, or what an integration composes into these frames. */
+export type SharedChange = { tokens: true } | { componentId: string } | { frameIds: readonly string[] }
 
 const instanceOf = (id: string) => ` ${DOOP_ATTR.instance}="${id}"`
 
@@ -124,7 +130,9 @@ export function restyledFrames<V extends { sent: SentFrames }>(
     const reached =
       'componentId' in change
         ? frame.html.includes(instanceOf(change.componentId))
-        : reaches(frame.html, names!, components)
+        : 'frameIds' in change
+          ? change.frameIds.includes(frame.id)
+          : reaches(frame.html, names!, components)
     if (!reached) continue
     const composed = legacyFrame(canvas, frame)
     const to = viewers.filter((viewer) => {

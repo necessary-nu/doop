@@ -84,7 +84,9 @@ const def = (canvasId: string, name: string) => defsOf(canvasId).find((each) => 
 /** What the write pipeline holds for this HTML once its instances are reconciled and at
  *  their components' current revision: what a propagation used to write into the frame. */
 function upToDate(canvas: Canvas, frameId: string, source: string): string {
-  return transaction(() => sourceHtml(canvas.id, prepareFrameHtml(canvas, frameId, source, 'Tester', source).html))
+  return transaction(() =>
+    sourceHtml({ id: frameId, canvasId: canvas.id }, prepareFrameHtml(canvas, frameId, source, 'Tester', source).html),
+  )
 }
 
 const BUTTON = '<button class="btn"><span data-doop-prop="label">Buy</span><i class="ico">→</i></button>'
@@ -483,7 +485,7 @@ describe('a definition that is damaged or gone', () => {
     expect(awake(canvas.id, stored)).toBe(html(page.id))
     expect(awake(canvas.id, broken)).toBe(html(page.id))
     const written = transaction(() => prepareFrameHtml(canvas, page.id, broken, 'Tester', broken).html)
-    expect(sourceHtml(canvas.id, written)).toBe(html(page.id))
+    expect(sourceHtml(page, written)).toBe(html(page.id))
   })
 
   it('renders a hollow definition’s references from its newest kept revision, and says so', () => {
@@ -821,7 +823,7 @@ describe('what a review of compact storage found', () => {
     expect(written).not.toContain('hidden')
     /* repaired: the same document renders whole on its next write */
     const repaired = transaction(() => prepareFrameHtml(canvas, page.id, written, 'Tester', written).html)
-    expect(sourceHtml(canvas.id, repaired)).toBe(whole)
+    expect(sourceHtml(page, repaired)).toBe(whole)
   })
 
   it('brings a re-rendered frame’s asset references up to date, though no row is written', async () => {

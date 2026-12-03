@@ -306,8 +306,11 @@ async function exportOutcome(fetched: Promise<Fetched>): Promise<string | null> 
  *  shows, so a draft in progress exports as typed. Nothing to fetch, so it
  *  cannot fail the way the rendered exports can. */
 export function downloadFrameHtml(frame: Frame, html = frame.html): void {
-  /* a file opened by itself: the canvas's token values and component styles go with it */
-  saveBlob(new Blob([composeFrame(html)], { type: 'text/html;charset=utf-8' }), `${frame.name || 'frame'}.html`)
+  /* a file opened by itself: the canvas's token values and component styles, and the integrations' parts, go with it */
+  saveBlob(
+    new Blob([composeFrame(html, frame.id)], { type: 'text/html;charset=utf-8' }),
+    `${frame.name || 'frame'}.html`,
+  )
 }
 
 /** Render and download a frame export, reporting through the canvas toast:

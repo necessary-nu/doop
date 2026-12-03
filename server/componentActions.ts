@@ -387,7 +387,7 @@ export function componentDetail(canvas: Canvas, def: ComponentDef) {
  *  Nothing the canvas supplies is in it, the token block included (a frame stored before
  *  lean storage still carries one): agents write `var(--name)` and never the block. */
 export function compactFrameHtml(frame: Frame): string {
-  return sourceHtml(frame.canvasId, compactDocument(frame.html, contextFor(frame.canvasId)))
+  return sourceHtml(frame, compactDocument(frame.html, contextFor(frame.canvasId)))
 }
 
 export type FrameEdit =
@@ -406,13 +406,13 @@ export type FrameEdit =
  */
 export function editFrameHtml(frame: Frame, find: string, replace: string): FrameEdit {
   const compact = compactFrameHtml(frame)
-  const composed = composedHtml(frame.canvasId, frame.html)
+  const composed = composedHtml(frame, frame.html)
   for (const form of new Set([compact, frame.html, composed])) {
     const count = form.split(find).length - 1
     if (count > 1) return { problem: 'ambiguous', count }
     if (count === 0) continue
     const html = form.replace(find, () => replace)
-    const lost = form === composed && sourceHtml(frame.canvasId, html) === sourceHtml(frame.canvasId, form)
+    const lost = form === composed && sourceHtml(frame, html) === sourceHtml(frame, form)
     return lost && find !== replace ? { problem: 'supplied' } : { html }
   }
   return { problem: 'not_found' }

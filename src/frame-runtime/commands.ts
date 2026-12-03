@@ -31,6 +31,7 @@ import { replaceImage } from './images'
 import { inspect, rootFill } from './inspect'
 import { render } from './morph'
 import { editGeometry } from './move'
+import { overflowById } from './overflow'
 import { pathInfo, setMovingDrawing, setPathEditing } from './paths'
 import { protoHtmlChanged, type ProtoMessageType } from './proto'
 import type { EditorMessage, EditorMessageOf, FrameRequests, FrameRequestType, ReqId } from './protocol'
@@ -375,6 +376,9 @@ const handlers: { [T in CommandType]: (d: EditorMessageOf<T>, ev: MessageEvent) 
     }
   },
   'doop:locate': locate,
+  'doop:overflow': (d) => {
+    if (Array.isArray(d.ids)) answer('doop:overflow-result', d.reqId, { overflow: overflowById(d.ids) })
+  },
 }
 
 function handle(d: EditorMessage, ev: MessageEvent): void {

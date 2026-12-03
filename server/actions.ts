@@ -59,7 +59,7 @@ import {
   type TokenRename,
 } from './tokenRenames.ts'
 import { withCanvasFaces, withCanvasFacesMidStream, withCanvasStyles } from './canvasFaces.ts'
-import { sameStored, storedHtml } from './frameCompose.ts'
+import { composeStreamsThrough, sameStored, storedHtml } from './frameCompose.ts'
 import { htmlLoaded } from './frameHtml.ts'
 import { sameAtRest, storesCompactly } from './frameRest.ts'
 import { withHostedIcons } from './iconProxy.ts'
@@ -85,6 +85,7 @@ import {
   type TokenType,
 } from '../shared/designTokens.ts'
 import { emitCanvasEvent } from './events.ts'
+import type { FrameRef, FramesCopied, FrameWrite, ServerExtension } from './extensions.ts'
 import type {
   Actor,
   Canvas,
@@ -105,6 +106,7 @@ import type {
   TaskFeedback,
 } from '../shared/types.ts'
 import { DOOP_ATTR } from '../shared/doopAttrs.ts'
+import type { FrameCopyClaim } from '../shared/frameCopy.ts'
 
 /**
  * Mutations shared by the REST API and the MCP tools. Every mutation
@@ -140,8 +142,82 @@ export function wire(b: Broadcast, t: AgentTouch) {
 /* With no operation open each of these acts at once, as it always did. */
 /* ------------------------------------------------------------------ */
 
-const broadcast: Broadcast = (canvasId, msg, excludeClientId) =>
-  afterCommit(() => (excludeClientId === undefined ? send(canvasId, msg) : send(canvasId, msg, excludeClientId)))
+export const broadcast: Broadcast = (canvasId, msg, excludeClientId) =>
+  afterCommit(() => {
+    if (excludeClientId === undefined) send(canvasId, msg)
+    else send(canvasId, msg, excludeClientId)
+    tellFrameWrite(canvasId, msg)
+  })
+
+type FrameWatcher = Pick<ServerExtension, 'id' | 'onFrameWritten' | 'onFramesCopied'>
+
+/* the integrations told of frame writes, read at each one (wired by index.ts: server/extensions.ts
+   imports much of the core) */
+let frameWatchers: () => readonly FrameWatcher[] = () => []
+
+export function tellFrameWritesTo(watchers: () => readonly FrameWatcher[]) {
+  frameWatchers = watchers
+}
+
+/* the version of each frame the integrations were last told of, so the room hearing of a frame
+   again with nothing written (a reveal's playback, a stream's healed copy) is not a write */
+const toldVersion = new WeakMap<Frame, string>()
+
+/** The frame's write, once per version of the frame; undefined for a frame told of already, or one
+ *  gone since. */
+function newVersionOf(canvasId: string, frameId: string): FrameWrite | undefined {
+  const frame = store.getFrame(frameId)
+  if (!frame || frame.canvasId !== canvasId) return undefined
+  const version = `${frame.updatedAt}:${frame.rendered ?? ''}`
+  if (toldVersion.get(frame) === version) return undefined
+  toldVersion.set(frame, version)
+  return { canvasId, frame }
+}
+
+function frameWriteOf(canvasId: string, msg: ServerMessage): FrameWrite | undefined {
+  if (msg.type === 'frame:deleted') return { canvasId, frameId: msg.frameId, deleted: true }
+  if (msg.type !== 'frame:created' && msg.type !== 'frame:updated') return undefined
+  return newVersionOf(canvasId, msg.frame.id)
+}
+
+/** Run one integration's hook. What it gets wrong is logged and never reaches the write, committed already. */
+function safely(watcher: FrameWatcher, hook: string, call: () => unknown) {
+  const failed = (error: unknown) => console.error(`[integrations] ${watcher.id} ${hook} failed:`, error)
+  try {
+    void Promise.resolve(call()).catch(failed)
+  } catch (error) {
+    failed(error)
+  }
+}
+
+function tellFrameWritten(change: FrameWrite | undefined, watchers: readonly FrameWatcher[]) {
+  if (!change) return
+  for (const watcher of watchers) safely(watcher, 'onFrameWritten', () => watcher.onFrameWritten!(change))
+}
+
+/** Tell every integration with an `onFrameWritten` of the write this room message is about. */
+function tellFrameWrite(canvasId: string, msg: ServerMessage) {
+  const watchers = frameWatchers().filter((watcher) => watcher.onFrameWritten)
+  if (watchers.length) tellFrameWritten(frameWriteOf(canvasId, msg), watchers)
+}
+
+function tellFramesCopied(copied: FramesCopied) {
+  if (!copied.frames.length) return
+  for (const watcher of frameWatchers())
+    if (watcher.onFramesCopied) safely(watcher, 'onFramesCopied', () => watcher.onFramesCopied!(copied))
+}
+
+/** The copies, each beside the frame it was made from: `copiedFrom` is the copy's id to its source's. */
+function copyPairs(
+  fromCanvasId: string,
+  toCanvasId: string,
+  copiedFrom: ReadonlyMap<string, string>,
+): FramesCopied['frames'] {
+  return [...copiedFrom].map(([to, from]) => ({
+    from: { canvasId: fromCanvasId, frameId: from },
+    to: { canvasId: toCanvasId, frameId: to },
+  }))
+}
 
 /** The database writes of this module, each waiting for the commit. The row is read when
  *  it is written, so a record changed again before then is stored as it ended up. */
@@ -879,11 +955,25 @@ export interface FrameAnchorInput {
 
 export const MAX_ELEMENT_SELECTOR_CHARS = 1_000
 
+/** A positional path past MAX_ELEMENT_SELECTOR_CHARS is not followed: cut short, it could name
+ *  another element (an ancestor). */
+const tooLongToFollow = (selector: string) => selector.length > MAX_ELEMENT_SELECTOR_CHARS
+
 /* Stamps that are in a frame's HTML in memory but not yet known to be on
    disk, per frame: the write that carries them, while one is out. An id is
    handed out only once its frame write has landed, whichever request made
    it and whether or not that first write failed. */
 const unsavedStamps = new Map<string, { ids: Set<string>; write?: Promise<void> }>()
+
+/** Stamps just written into the frame in memory, handed out only once a stored copy carries them
+ *  (`stampSaved`). A sub-commit: a stamp is an annotation that stands whatever becomes of the
+ *  operation (it goes to disk before anything names it), and nothing is held across the write. */
+function holdUntilSaved(frameId: string, ids: readonly string[]) {
+  const pending = unsavedStamps.get(frameId) ?? { ids: new Set<string>() }
+  for (const id of ids) pending.ids.add(id)
+  unsavedStamps.set(frameId, pending)
+  checkpoint()
+}
 
 /** Resolves true once `id` is in a stored copy of the frame: at once for an
  *  id that was never pending, else after the write that carries it (a write
@@ -929,8 +1019,9 @@ async function stampSaved(frameId: string, id: string): Promise<boolean> {
  *  activity line). Whatever names the id (a comment, a copied link) is
  *  written after this returns, so the frame carrying it is on disk first.
  *  Undefined when the frame is gone, is being streamed into, the selector
- *  does not resolve in the stored HTML, or the stamp cannot be written (it
- *  then stays in memory, unnamed, and goes to disk with a later save). */
+ *  is longer than MAX_ELEMENT_SELECTOR_CHARS or does not resolve in the
+ *  stored HTML, or the stamp cannot be written (it then stays in memory,
+ *  unnamed, and goes to disk with a later save). */
 export async function ensureElementId(
   frameId: string,
   selector: string,
@@ -940,8 +1031,8 @@ export async function ensureElementId(
   like?: string,
 ): Promise<{ id: string; frame: Frame } | undefined> {
   const frame = store.getFrame(frameId)
-  if (!frame || isFrameStreaming(frameId)) return undefined
-  const stamped = stampElementId(frame.html, selector.slice(0, MAX_ELEMENT_SELECTOR_CHARS), { like })
+  if (!frame || isFrameStreaming(frameId) || tooLongToFollow(selector)) return undefined
+  const stamped = stampElementId(frame.html, selector, { like })
   if (!stamped) return undefined
   if (stamped.html === frame.html) {
     if (!(await stampSaved(frameId, stamped.id))) return undefined
@@ -951,12 +1042,7 @@ export async function ensureElementId(
   }
   const next = store.updateFrame(frameId, { html: stamped.html }, by, { annotation: true })
   if (!next) return undefined
-  const pending = unsavedStamps.get(frameId) ?? { ids: new Set<string>() }
-  pending.ids.add(stamped.id)
-  unsavedStamps.set(frameId, pending)
-  /* a sub-commit: the stamp is an annotation that stands whatever becomes of the request
-     (it goes to disk here, before anything names it), and nothing is held across the write */
-  checkpoint()
+  holdUntilSaved(frameId, [stamped.id])
   if (!(await stampSaved(frameId, stamped.id))) return undefined
   /* deleted meanwhile: an update now would put it back on every screen */
   if (!store.getFrame(frameId)) return undefined
@@ -1075,25 +1161,25 @@ export async function backfillElementIds(
       counts.failed += rows.length
       console.error(`[comments] element id backfill: frame ${frameId} not written, left for the next boot:`, err)
     }
-    let written: ReturnType<typeof stampElementIds>
+    let written: Awaited<ReturnType<typeof stampElementIds>>
     try {
-      /* through the canvas write entry, every stamp in one write, as an operation of its own:
-         committed when this resolves, and then stored before any comment names the ids */
+      /* through the canvas write entry, every stamp in one write, as an operation of its own,
+         resolved once the frame carrying them is stored: before any comment names the ids */
       written = await runOperation('element id backfill', loaded.canvasId, () =>
         runCanvasWrite(loaded.canvasId, {
           type: 'stamp-element-ids',
           frameId,
           selectors: rows.map((row) => row.selector),
+          by: loaded.updatedBy,
         }),
       )
-      if (written?.frame) await persist.saveFrameNow(written.frame)
     } catch (err) {
       leave(err)
       continue
     }
-    /* gone, mid-stream or refused: tried again at the next boot */
+    /* gone, mid-stream, refused or not stored: tried again at the next boot */
     if (!written) {
-      leave('the frame is gone, being streamed into, or refused the write')
+      leave('the frame is gone, being streamed into, or refused or failed the write')
       continue
     }
     rows.forEach(({ comment }, i) => {
@@ -1133,39 +1219,48 @@ function reanchored(comment: ElementComment): boolean {
   return findComment(comment.id) !== comment
 }
 
-/** The element ids of several positional selectors in one frame (the boot backfill): every
- *  stamp made into the frame's HTML, then one annotation write, shown to the room when its
- *  operation commits, like every write. Per selector, in order: its id, `lost` where the path no
- *  longer resolves, or the error that stopped it. `frame` is the frame as written; absent when
- *  nothing needed writing. Undefined when the frame is gone, is being streamed into, or the
- *  write was refused. Durable once its row is stored: the caller stores it after the commit. */
-export function stampElementIds(
+/** One selector's element: its id, `lost` where the selector finds nothing, or the error that stopped it. */
+type ElementStamp = { id: string } | { lost: true } | { error: unknown }
+
+/** The element ids of several positional selectors in one frame (the boot backfill,
+ *  `doop.ensureElementIds` for integrations): the id each element wears, else a fresh one, every
+ *  stamp in one annotation write (sign-off stands, no design-history version, no activity line),
+ *  shown to the room at once. Per selector, in order: its id, `lost` where the path does not
+ *  resolve or is longer than MAX_ELEMENT_SELECTOR_CHARS, or the error that stopped it. Resolves once every id is in a stored copy of the frame,
+ *  as `ensureElementId` does, so whatever names them is written after the frame that carries them;
+ *  the write stands whatever becomes of the operation it ran in. Undefined when the frame is gone,
+ *  is being streamed into, or the write was refused or could not be stored (the stamps then stay
+ *  in memory, unnamed, and go to disk with a later save). */
+export async function stampElementIds(
   frameId: string,
   selectors: readonly string[],
-): { frame?: Frame; stamps: Array<{ id: string } | { lost: true } | { error: unknown }> } | undefined {
+  by: string,
+): Promise<{ frame: Frame; stamps: ElementStamp[] } | undefined> {
   const frame = store.getFrame(frameId)
   if (!frame || isFrameStreaming(frameId)) return undefined
   let html = frame.html
-  const stamps = selectors.map((selector) => {
+  const added: string[] = []
+  const stamps = selectors.map((selector): ElementStamp => {
+    if (tooLongToFollow(selector)) return { lost: true as const }
     try {
       const result = stampElementId(html, selector)
       if (!result) return { lost: true as const }
+      if (result.html !== html) added.push(result.id)
       html = result.html
       return { id: result.id }
     } catch (error) {
       return { error }
     }
   })
-  if (html === frame.html) return { stamps }
-  const next = store.updateFrame(frameId, { html }, frame.updatedBy, { annotation: true })
-  if (!next) return undefined
-  /* sent when the write's operation commits (broadcast waits for it) */
-  broadcast(next.canvasId, {
-    type: 'frame:updated',
-    frame: next,
-    actor: resolveActor({ name: next.updatedBy, kind: 'user' }),
-  })
-  return { frame: next, stamps }
+  if (added.length) {
+    const next = store.updateFrame(frameId, { html }, by, { annotation: true })
+    if (!next) return undefined
+    broadcast(next.canvasId, { type: 'frame:updated', frame: next, actor: resolveActor({ name: by, kind: 'user' }) })
+    holdUntilSaved(frameId, added)
+  }
+  for (const stamp of stamps) if ('id' in stamp && !(await stampSaved(frameId, stamp.id))) return undefined
+  const current = store.getFrame(frameId)
+  return current && { frame: current, stamps }
 }
 
 /** The canvas write entry (server/canvasWrites.ts), which imports this module: reached when a
@@ -2161,6 +2256,10 @@ const STREAM_TAIL_CHARS = Math.max(256, EMBEDDED_MIN_LENGTH)
 
 const streams = new Map<string, StreamState>() // frameId -> state
 
+/* nothing the server composes hands an integration a frame being streamed into: said here, where
+   the streams are, so no caller of the composition has to remember to ask (server/frameCompose.ts) */
+composeStreamsThrough(isFrameMidStream)
+
 /** The HTML a frame had before its live stream began, or undefined when none is open. */
 export function streamBase(frameId: string): string | undefined {
   return streams.get(frameId)?.base
@@ -2282,9 +2381,9 @@ function finishStream(frameId: string, logDone: boolean) {
   for (const { rename, marks } of pendingRenames.get(frameId) ?? [])
     renamed = advanceInstanceMarks(applyRename(renamed, rename), marks)
   dropKey(pendingRenames, frameId)
-  const html = storedHtml(current.canvasId, withCanvasStyles(current.canvasId, renamed))
+  const html = storedHtml(current, withCanvasStyles(current.canvasId, renamed))
   /* compare the HTML, not the objects: updateFrame edits the frame in place */
-  const htmlChanged = !sameStored(current.canvasId, html, current.html)
+  const htmlChanged = !sameStored(current, html, current.html)
   const frame = htmlChanged ? store.updateFrame(frameId, { html }, s.actor.name)! : current
   /* the store keeps what arrived; viewers get it healed, like every chunk,
      so a script cut off mid-way never runs in their frames */
@@ -2399,7 +2498,7 @@ export function closeStream(frameId: string, lastActivity: number): boolean {
 function settleIdleStream(frameId: string, s: StreamState) {
   const before = store.getFrame(frameId)
   const prepared = before ? prepareWrite(before.canvasId, before.id, before.html, before.html, s.actor.name) : undefined
-  if (before && prepared && !sameStored(before.canvasId, prepared.html, before.html)) {
+  if (before && prepared && !sameStored(before, prepared.html, before.html)) {
     const prior = priorState(before)
     const frame = store.updateFrame(frameId, { html: prepared.html }, s.actor.name)!
     noteHtmlChange(prior, s.actor, 'continue')
@@ -2460,7 +2559,16 @@ function prepareWrite(
   html: string,
   priorHtml: string,
   by: string,
-  { carried = [], refuseUnclosed = false }: { carried?: ComponentIssue[]; refuseUnclosed?: boolean } = {},
+  {
+    carried = [],
+    refuseUnclosed = false,
+    composedFor = frameId,
+  }: {
+    carried?: ComponentIssue[]
+    refuseUnclosed?: boolean
+    /** the frame whose composition `html` may carry, when not this one (`storedHtml`) */
+    composedFor?: string
+  } = {},
 ) {
   const canvas = store.getCanvas(canvasId)
   if (!canvas) return { html, changed: [] as ComponentDef[] }
@@ -2474,7 +2582,8 @@ function prepareWrite(
   /* faces after the components: an expanded <doop-use> may name a library family. The
      font scan reads the composed document (a component's rules, a font token's value);
      what is stored is its source (server/frameCompose.ts) */
-  return { ...prepared, html: storedHtml(canvasId, withCanvasFaces(canvasId, prepared.html)) }
+  const composed = withCanvasFaces(canvasId, prepared.html)
+  return { ...prepared, html: storedHtml({ id: frameId, canvasId }, composed, composedFor) }
 }
 
 /** Components a canvas just took up from its workspace library: the room gets
@@ -2687,7 +2796,7 @@ export function propagateIntoFrame(
   if (prepared.changed.length) queuePropagation(canvasId, prepared.changed, actor)
   /* the ordinary write's font pass too: a main that took up a library family
      brings its face along to every frame it reaches */
-  const html = storedHtml(canvasId, withCanvasFaces(canvasId, prepared.html))
+  const html = storedHtml(frame, withCanvasFaces(canvasId, prepared.html))
   const latest = store.getFrame(frameId)
   if (!latest) return {}
   /* written underneath the preparation: what was prepared is of an older frame */
@@ -2695,7 +2804,7 @@ export function propagateIntoFrame(
   /* a change to the component's rules alone leaves the frame's source as it is (instances
      are marked with the revision their markup last changed at, `renderRev`): no row, no
      version, no message. The room restyles from the `component` message */
-  if (sameStored(canvasId, html, latest.html)) return {}
+  if (sameStored(latest, html, latest.html)) return {}
   /* the comparison out of budget, or tripping on markup: the ordinary write below needs none */
   const sameSource = storesCompactly(canvas) && sameAtRestOrNot(html, latest.html, canvas.components ?? [])
   if (sameSource) {
@@ -2878,7 +2987,7 @@ const appendChunk = atomic(function appendChunk(
     : {
         html: pendingRenames.has(frameId)
           ? joined
-          : storedHtml(before.canvasId, withCanvasFacesMidStream(before.canvasId, joined)),
+          : storedHtml(before, withCanvasFacesMidStream(before.canvasId, joined)),
         changed: [] as ComponentDef[],
       }
   const html = prepared.html
@@ -2970,10 +3079,13 @@ export function deleteGuide(canvasId: string, guideId: string, actor: Actor) {
   if (store.deleteGuide(canvasId, guideId)) broadcast(canvasId, { type: 'guide', id: guideId, guide: null, actor })
 }
 
-/** Copy a page with its frames; peers get the page list and each new frame. */
+/** Copy a page with its frames; peers get the page list and each new frame, and integrations
+ *  which frame each copy was made from. */
 export async function duplicatePage(canvasId: string, pageId: string, actor: Actor) {
   const copy = await store.duplicatePage(canvasId, pageId, actor.name)
   if (!copy) return undefined
+  const frames = copyPairs(canvasId, canvasId, copy.copiedFrom)
+  afterCommit(() => tellFramesCopied({ reason: 'page', frames }))
   broadcast(canvasId, { type: 'canvas:pages', pages: copy.pages, actor })
   for (const guide of copy.guides) broadcast(canvasId, { type: 'guide', id: guide.id, guide, actor })
   for (const frame of copy.frames) {
@@ -2983,6 +3095,74 @@ export async function duplicatePage(canvasId: string, pageId: string, actor: Act
   logActivity(canvasId, actor, `duplicated page “${copy.source.name}” as “${copy.page.name}”`)
   touch(canvasId, actor)
   return copy
+}
+
+/** Copy a canvas into a new one for `ownerId` (store.duplicateCanvas, whose options it takes):
+ *  `community` when it is a copy of a Community listing. The copy is stored before this answers
+ *  and stands whatever becomes of the request that asked, so integrations are told now, outside
+ *  it, which frame each copy was made from, then of each new frame as written. */
+export async function duplicateCanvas(
+  sourceId: string,
+  ownerId: string,
+  by: string,
+  reason: 'canvas' | 'community',
+  options: Parameters<typeof store.duplicateCanvas>[3] = {},
+): Promise<Canvas | undefined> {
+  const copy = await store.duplicateCanvas(sourceId, ownerId, by, options)
+  if (!copy) return undefined
+  const { canvas, copiedFrom } = copy
+  detached(() => {
+    tellFramesCopied({ reason, frames: copyPairs(sourceId, canvas.id, copiedFrom) })
+    const watchers = frameWatchers().filter((watcher) => watcher.onFrameWritten)
+    if (watchers.length)
+      for (const frame of canvas.frames) tellFrameWritten(newVersionOf(canvas.id, frame.id), watchers)
+  })
+  return canvas
+}
+
+/** What a new frame was made from, once its creator's claim is checked (`copySource`). */
+export type CopySource = { from: FrameRef; reason: 'restore' | 'frame' }
+
+/* Frames deleted lately, by id: the canvas each was on. The editor's undo or redo that brings one
+   back names it (`copiedFrom`, `restore`), and integrations hear the new frame is that one, on that
+   canvas only and once. In memory and bounded: after a restart, or past this many deletions, the
+   frame comes back as a new one. */
+const deletedFrames = new Map<string, string>()
+const MAX_DELETED_FRAMES = 10_000
+
+function noteDeleted(frameId: string, canvasId: string) {
+  deletedFrames.set(frameId, canvasId)
+  const [oldest] = deletedFrames.keys()
+  if (deletedFrames.size > MAX_DELETED_FRAMES && oldest !== undefined) deletedFrames.delete(oldest)
+}
+
+/** The frame a new one on `canvasId` was made from, when its creator's claim holds: a frame deleted
+ *  from this canvas lately, brought back (`restore`), or a frame on a canvas `readable` lets the
+ *  creator read, copied (`frame`). Undefined for any other claim: the frame is made all the same,
+ *  as a new one, and nobody is told it is a copy. */
+export function copySource(
+  canvasId: string,
+  claim: FrameCopyClaim | undefined,
+  readable: (canvas: Canvas) => boolean,
+): CopySource | undefined {
+  if (!claim) return undefined
+  const { frameId, reason } = claim
+  if (reason === 'restore')
+    return deletedFrames.get(frameId) === canvasId ? { from: { canvasId, frameId }, reason } : undefined
+  const source = store.getFrame(frameId)
+  const canvas = source && store.getCanvas(source.canvasId)
+  return canvas && readable(canvas) ? { from: { canvasId: canvas.id, frameId }, reason } : undefined
+}
+
+/** Integrations are told, once the creation commits, which frame `frameId` was made from; a
+ *  deletion is brought back once, by the first creation that claims it. */
+function tellCopiedFrom(source: CopySource, canvasId: string, frameId: string) {
+  afterCommit(() => {
+    const { from, reason } = source
+    if (reason === 'restore' && deletedFrames.get(from.frameId) !== from.canvasId) return
+    if (reason === 'restore') deletedFrames.delete(from.frameId)
+    tellFramesCopied({ reason, frames: [{ from, to: { canvasId, frameId } }] })
+  })
 }
 
 export const createFrame = atomic(function createFrame(
@@ -3000,18 +3180,24 @@ export const createFrame = atomic(function createFrame(
     locked?: boolean
     z?: number
     rotation?: number
+    /** the frame it is made from, checked (`copySource`) */
+    copiedFrom?: CopySource
   },
   actor: Actor,
 ): Frame | undefined {
-  if (input.html !== undefined) {
-    /* no id yet: a main marker arriving in a new frame is a copy of that main */
-    const prepared = prepareWrite(canvasId, '', repairEscapedHtml(input.html), '', actor.name, {
+  const { copiedFrom, ...fields } = input
+  if (fields.html !== undefined) {
+    /* no id yet: a main marker arriving in a new frame is a copy of that main. A copy from a
+       client that cannot compose is its source's composed document: the packages take out what
+       they composed into that frame */
+    fields.html = prepareWrite(canvasId, '', repairEscapedHtml(fields.html), '', actor.name, {
       refuseUnclosed: actor.kind === 'agent',
-    })
-    input = { ...input, html: prepared.html }
+      composedFor: copiedFrom?.from.frameId,
+    }).html
   }
-  const frame = store.createFrame(canvasId, input, actor.name)
+  const frame = store.createFrame(canvasId, fields, actor.name)
   if (!frame) return undefined
+  if (copiedFrom) tellCopiedFrom(copiedFrom, canvasId, frame.id)
   const createIssues = takeComponentIssues('')
   if (createIssues.length) setKey(componentIssues, frame.id, createIssues)
   setKey(bursts, frame.id, { actor, lastAt: frame.createdAt })
@@ -3219,6 +3405,7 @@ export const deleteFrame = atomic(function deleteFrame(frameId: string, actor: A
   dropKey(unsavedStamps, frameId)
   dropKey(bursts, frameId)
   afterCommit(() => thumbs.purge(frameId))
+  afterCommit(() => noteDeleted(frameId, frame.canvasId))
   broadcast(frame.canvasId, { type: 'frame:deleted', frameId, actor })
   releaseMains(frame.canvasId, frameId, actor)
   logActivity(frame.canvasId, actor, `deleted frame “${frame.name}”`, frame.id)
@@ -3481,10 +3668,10 @@ function restyleTokenFrames(
     }
     let html = frame.html
     if (rename) html = advanceInstanceMarks(applyRename(html, rename), marks)
-    html = storedHtml(canvasId, withCanvasStyles(canvasId, html))
+    html = storedHtml(frame, withCanvasStyles(canvasId, html))
     /* lean storage: a value is not in the frame, so only a rename, a theme attribute or
        a font face that comes or goes with the change is a reason to write it */
-    if (sameStored(canvasId, html, frame.html)) continue
+    if (sameStored(frame, html, frame.html)) continue
     const prevHtml = frame.html
     const updated = store.updateFrame(frame.id, { html }, actor.name, { annotation: true })
     if (!updated) continue

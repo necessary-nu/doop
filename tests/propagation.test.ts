@@ -46,7 +46,7 @@ const doc = (body: string, css = '') =>
   `<!doctype html><html><head><style>${css}</style></head><body>${body}</body></html>`
 
 /* as rendered: a frame stores its source, and these cases are about what it shows */
-const framed = (id: string) => composedHtml(store.getFrame(id)!.canvasId, store.getFrame(id)!.html)
+const framed = (id: string) => composedHtml(store.getFrame(id)!, store.getFrame(id)!.html)
 const current = (canvasId: string, id: string) => store.getComponents(canvasId).find((d) => d.id === id)!
 
 /** A Button main, a Card main built from it, and `pages` frames using one or both. */
@@ -141,7 +141,7 @@ function oldPropagateComponents(canvasId: string, changed: ComponentDef[], origi
 
 /* as rendered: the queue stores each frame's source, the old sweep the composed document */
 const htmlOf = (canvas: Canvas) =>
-  Object.fromEntries(canvas.frames.map((frame) => [frame.id, composedHtml(canvas.id, frame.html)]))
+  Object.fromEntries(canvas.frames.map((frame) => [frame.id, composedHtml(frame, frame.html)]))
 const defsOf = (canvas: Canvas) =>
   (canvas.components ?? []).map(({ updatedAt: _at, history, ...def }) => ({
     ...def,
