@@ -1,0 +1,50 @@
+{
+  "name": "@doop-design/integration-api",
+  "version": "1.0.0",
+  "description": "Types for building Doop integration packages: the client API, the server API, ServerExtension, ClientIntegration and manifest.json.",
+  "keywords": [
+    "doop",
+    "design",
+    "integration",
+    "plugin",
+    "types"
+  ],
+  "homepage": "https://github.com/doop-design/doop/tree/main/integration-api#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/doop-design/doop.git",
+    "directory": "integration-api"
+  },
+  "bugs": {
+    "url": "https://github.com/doop-design/doop/issues"
+  },
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts"
+    },
+    "./server": {
+      "types": "./server.d.ts"
+    },
+    "./manifest": {
+      "types": "./manifest.d.ts"
+    },
+    "./manifest.schema.json": "./manifest.schema.json",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.d.ts",
+    "server.d.ts",
+    "manifest.d.ts",
+    "manifest.schema.json",
+    "types",
+    "README.md",
+    "LICENSE"
+  ],
+  "peerDependencies": {
+    "@types/react": "^19.0.0",
+    "react": "^19.0.0"
+  }
+}

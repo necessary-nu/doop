@@ -319,7 +319,7 @@ export function isTablePart(markup: string): boolean {
 }
 
 /** One element's markup parsed where it can stand: a table part inside what holds it. */
-export function rootFragment(markup: string) {
+export function rootFragment(markup: string): Tree.DocumentFragment {
   const tag = leadingTag(markup)
   return fragmentIn(markup, tag ? TABLE_PARENT[tag] : undefined)
 }

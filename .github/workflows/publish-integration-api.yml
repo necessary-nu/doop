@@ -1,0 +1,56 @@
+# Publishes the types integration packages are written against to npm as
+# @doop-design/integration-api (scripts/pack-integration-api.mjs).
+#
+# Push the tag `integration-api-v<version>`, where <version> is the one in
+# integration-api/package.json: its major version is the newest apiVersion the server supports
+# (SUPPORTED_API_VERSIONS in shared/integrationManifest.ts), which the pack checks. A manual run
+# packs the types and uploads them as an artifact without publishing, to look at what would go out.
+#
+# Publishing uses npm trusted publishing: the package names this repository and this workflow
+# file as its trusted publisher on npmjs.com, so no npm token is stored here. What npm asks for
+# (docs.npmjs.com/trusted-publishers): a GitHub-hosted runner, npm 11.5.1 or newer, `id-token:
+# write`, and a `repository.url` in the package's manifest that is this repository
+# (integration-api/package.json). The package's first publish is done by hand, since a trusted
+# publisher is set on a package that exists.
+name: Publish integration API types
+
+on:
+  push:
+    tags: ['integration-api-v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+          registry-url: https://registry.npmjs.org
+      # the pack type-checks the declarations it writes, and fails on a version whose major is not the apiVersion
+      - run: bun run pack:integration-api
+      - name: Check the tag is this version
+        if: github.event_name == 'push'
+        run: |
+          version=$(node -p "require('./integration-api/dist/package.json').version")
+          if [ "$GITHUB_REF_NAME" != "integration-api-v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match package.json version $version (expected integration-api-v$version)"
+            exit 1
+          fi
+      - name: Check a package type-checks against the packed types
+        run: bun run test tests/integrationApiPack.test.ts
+      - uses: actions/upload-artifact@v7
+        with:
+          name: doop-integration-api
+          path: integration-api/dist
+      - name: Publish to npm
+        if: github.event_name == 'push'
+        run: |
+          npm install -g npm@latest
+          npm publish ./integration-api/dist --access public
