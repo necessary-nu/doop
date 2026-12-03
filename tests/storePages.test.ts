@@ -151,7 +151,7 @@ it('points a copied canvas’s prototype links and flow starts at the copied fra
   )
   store.setFlowStart(canvas.id, page!.id, target.id)
 
-  const copy = (await store.duplicateCanvas(canvas.id, 'bob', 'bob'))!
+  const copy = (await store.duplicateCanvas(canvas.id, 'bob', 'bob'))!.canvas
   const copiedTarget = copy.frames.find((f) => f.name === 'Target')!
   expect(copy.frames.find((f) => f.name === 'Start')!.html).toContain(`overlay:${copiedTarget.id}`)
   expect(canvasPages(copy)[0]!.startFrameId).toBe(copiedTarget.id)
@@ -173,7 +173,7 @@ it('keeps a page’s background across page-list saves and gives it to copies of
   ])
   const copy = await store.duplicatePage(canvas.id, page!.id, 'alice')
   expect(copy!.page.background).toBe('#1e1e1e')
-  const twin = await store.duplicateCanvas(canvas.id, 'alice', 'alice')
+  const twin = (await store.duplicateCanvas(canvas.id, 'alice', 'alice'))?.canvas
   expect(canvasPages(twin!).map((p) => p.background)).toEqual(['#1e1e1e', '#1e1e1e', undefined])
   expect(store.setPageBackground(canvas.id, page!.id, null)).toEqual([
     { id: page!.id, name: 'Renamed' },

@@ -322,6 +322,7 @@ describe('workspace library tools', () => {
     await card(kit.id)
     /* a copied canvas keeps its component ids: two libraries now publish a "Card" under one id */
     const copy = (await store.duplicateCanvas(kit.id, OWNER, 'Owner', { name: 'Kit copy', workspaceId: workspace.id }))!
+      .canvas
     await call('update_component', { canvas_id: copy.id, component: 'Card', find: 'Title', replace: 'Copied' })
     await call('publish_library', { canvas_id: kit.id })
     await call('publish_library', { canvas_id: copy.id })
@@ -349,6 +350,7 @@ describe('workspace library tools', () => {
     await call('publish_library', { canvas_id: kit.id })
     /* the consumer is a copy of the kit, so it has its own Card under the kit's id */
     const consumer = (await store.duplicateCanvas(kit.id, OWNER, 'Owner', { name: 'Site', workspaceId: workspace.id }))!
+      .canvas
 
     const pricing = workspaceCanvas('Pricing', workspace.id)
     await call('create_component', {

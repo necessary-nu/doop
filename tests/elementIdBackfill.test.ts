@@ -42,6 +42,7 @@ vi.mock('../server/distill.ts', () => ({ onDecision: () => {} }))
 
 const actions = await import('../server/actions.ts')
 const { store } = await import('../server/store.ts')
+const { detached } = await import('../server/journal.ts')
 
 const frame = (id: string, html: string): Frame => ({
   id,
@@ -171,7 +172,8 @@ describe('backfillElementIds', () => {
   it('leaves a thread moved while the frame write was out where it was moved to', async () => {
     mocks.duringFrameWrite = async () => {
       mocks.duringFrameWrite = undefined
-      await actions.moveComment('k1', { pageId: 'p1', x: 40, y: 50 }, 'bob')
+      /* a person's request of its own, never part of the backfill's operation the write is out in */
+      await detached(() => actions.moveComment('k1', { pageId: 'p1', x: 40, y: 50 }, 'bob'))
       writes.push('moved')
     }
     const counts = await actions.backfillElementIds(
@@ -268,5 +270,23 @@ describe('stamping an element for a new comment', () => {
     expect(sent).not.toContain('comment')
     /* the stamp's write landed after the delete: the row goes again */
     expect(writes).toEqual(['delete:f1', 'frame:f1', 'delete:f1'])
+  })
+})
+
+describe('a selector longer than MAX_ELEMENT_SELECTOR_CHARS', () => {
+  /* the section's paragraph, padded past the cap: cut to the cap, it names the section */
+  const padded = `body > section${' '.repeat(actions.MAX_ELEMENT_SELECTOR_CHARS)}> p`
+
+  it('finds nothing among several, and stamps nothing for it', async () => {
+    const stamped = await actions.stampElementIds('f2', [padded], 'alice')
+    expect(stamped?.stamps).toEqual([{ lost: true }])
+    expect(store.getFrame('f2')!.html).toBe('<section><p>Deep</p></section>')
+    expect(writes).toEqual([])
+  })
+
+  it('is refused for one element, never cut to a path that names another', async () => {
+    expect(await actions.ensureElementId('f2', padded, 'alice')).toBeUndefined()
+    expect(store.getFrame('f2')!.html).toBe('<section><p>Deep</p></section>')
+    expect(writes).toEqual([])
   })
 })

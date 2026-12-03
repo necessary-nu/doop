@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { frameCopyClaim } from '../shared/frameCopy.ts'
 import { finite } from '../shared/schemaFields.ts'
 
 /* The bodies of POST /api/canvases/:id/frames and PATCH /api/frames/:id, parsed by `validated`
@@ -26,8 +27,8 @@ const coerced = { hidden: z.unknown(), locked: z.unknown() }
  *  gives it its default, as it always has. */
 const orDefault = <Field extends z.ZodTypeAny>(field: Field) => field.nullish().transform((value) => value ?? undefined)
 
-/** A new frame: `hidden`, `locked` and `z` let undo bring a deleted frame back as it was. A
- *  null `pageId` is still a 400, as it was. */
+/** A new frame: `hidden`, `locked` and `z` let undo bring a deleted frame back as it was, and
+ *  `copiedFrom` names the frame it is made from. A null `pageId` is still a 400, as it was. */
 export const frameCreateSchema = z.object({
   name: orDefault(fields.name),
   pageId: fields.pageId.optional(),
@@ -38,6 +39,7 @@ export const frameCreateSchema = z.object({
   html: orDefault(fields.html),
   z: orDefault(fields.z),
   rotation: orDefault(finite),
+  copiedFrom: orDefault(frameCopyClaim),
   ...coerced,
 })
 

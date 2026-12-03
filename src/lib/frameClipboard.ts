@@ -10,6 +10,7 @@ import { stageViewportSize } from './framePlacement'
 import { importSvgInBrowser, looksLikeSvg } from './svgImport'
 import { importPdf, isPdfFile } from './pdfImport'
 import { DOOP_ATTR } from '../../shared/doopAttrs'
+import type { FrameCopyClaim } from '../../shared/frameCopy'
 
 /** One copied frame, positioned relative to the top-left of the copied group
  *  so a multi-frame paste keeps the frames' layout. */
@@ -22,6 +23,8 @@ interface ClipFrame {
   height: number
   /** degrees clockwise about the centre, when the copied frame was turned */
   rotation?: number
+  /** the copied frame (absent from a clip written before it was kept), which a paste names as its source */
+  frameId?: string
 }
 
 interface FrameClip {
@@ -47,12 +50,17 @@ export function copyFrames(frames: Frame[]): boolean {
       width: f.width,
       height: f.height,
       ...(f.rotation ? { rotation: f.rotation } : {}),
+      frameId: f.id,
     })),
   }
   localStorage.setItem(CLIP_KEY, JSON.stringify(clip))
   localStorage.removeItem(ELEMENT_CLIP_KEY)
   return true
 }
+
+/** What a frame made from `frameId` says it was made from: a copy of that frame. */
+const copyOf = (frameId: string | undefined): { copiedFrom?: FrameCopyClaim } =>
+  frameId ? { copiedFrom: { frameId, reason: 'frame' } } : {}
 
 function readClip(): ClipFrame[] {
   const raw = localStorage.getItem(CLIP_KEY)
@@ -111,6 +119,7 @@ function createFromClip(canvasId: string, x: number, y: number) {
         x: Math.round(x + f.x),
         y: Math.round(y + f.y),
         ...(f.rotation ? { rotation: f.rotation } : {}),
+        ...copyOf(f.frameId),
       },
     })),
   ).then((created) => {
@@ -433,6 +442,7 @@ export function duplicateFrames(frames: Frame[]) {
         width: frame.width,
         height: frame.height,
         ...(frame.rotation ? { rotation: frame.rotation } : {}),
+        ...copyOf(frame.id),
       },
     })),
   ).then((created) => {
@@ -482,6 +492,7 @@ export function replaceFramesWithClip(canvasId: string, targets: Frame[]): boole
             x: Math.round(target.x + f.x),
             y: Math.round(target.y + f.y),
             ...(f.rotation ? { rotation: f.rotation } : {}),
+            ...copyOf(f.frameId),
           }),
         ),
       )

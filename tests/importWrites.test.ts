@@ -172,23 +172,29 @@ describe('an import that lands frame after frame in the background', () => {
 describe('the element-id backfill command', () => {
   const page = '<main><p>one</p><p>two</p></main>'
 
-  it('saves and tells the room only when its operation commits: undone, it leaves both untouched', async () => {
+  it('stores the stamps and tells the room before it answers, standing whatever becomes of the request', async () => {
     const frame = actions.createFrame(canvasId, { name: 'Commented', html: page }, person)!
     await new Promise((resolve) => setTimeout(resolve, 0))
     rows.saved = []
     sent = []
     const request = openTransaction()
     const written = await request.run(() =>
-      runCanvasWrite(canvasId, { type: 'stamp-element-ids', frameId: frame.id, selectors: ['body > main > p'] }),
+      runCanvasWrite(canvasId, {
+        type: 'stamp-element-ids',
+        frameId: frame.id,
+        selectors: ['body > main > p'],
+        by: 'Ada',
+      }),
     )
     expect(written?.stamps).toEqual([{ id: expect.any(String) }])
-    expect(sent).toEqual([])
+    const stamped = store.getFrame(frame.id)!.html
+    expect(stamped).toContain('data-doop-id')
+    /* a sub-commit, as one element's stamp is: stored before anything can name the ids */
+    expect(rows.saved).toContain(stamped)
+    expect(sent).toEqual([expect.objectContaining({ type: 'frame:updated' })])
     request.rollback()
     await new Promise((resolve) => setTimeout(resolve, 50))
-    expect(store.getFrame(frame.id)?.html).toBe(page)
-    expect(sent).toEqual([])
-    /* the undo may store the frame again as it was, never with the stamp */
-    expect(rows.saved.filter((html) => html.includes('data-doop-id'))).toEqual([])
+    expect(store.getFrame(frame.id)?.html).toBe(stamped)
   })
 
   it('refuses a frame that is being streamed into', async () => {
@@ -196,7 +202,12 @@ describe('the element-id backfill command', () => {
     actions.appendFrameHtml(frame.id, '<main><p>one</p>', person, { start: true })
     const html = store.getFrame(frame.id)!.html
     expect(
-      await runCanvasWrite(canvasId, { type: 'stamp-element-ids', frameId: frame.id, selectors: ['body > main > p'] }),
+      await runCanvasWrite(canvasId, {
+        type: 'stamp-element-ids',
+        frameId: frame.id,
+        selectors: ['body > main > p'],
+        by: 'Ada',
+      }),
     ).toBeUndefined()
     expect(store.getFrame(frame.id)?.html).toBe(html)
   })

@@ -59,7 +59,7 @@ describe('server frame stacking', () => {
     store.createFrame(canvasId, { name: 'a' }, 'kevin')
     const b = store.createFrame(canvasId, { name: 'b' }, 'kevin')!
     store.updateFrame(b.id, { z: -1 }, 'kevin')
-    const copy = await store.duplicateCanvas(canvasId, 'kevin', 'kevin')
+    const copy = (await store.duplicateCanvas(canvasId, 'kevin', 'kevin'))?.canvas
     expect(copy!.frames.map((f) => f.name)).toEqual(['b', 'a'])
   })
 })

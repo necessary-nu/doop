@@ -188,13 +188,15 @@ export type StampElementIdCommand = {
 }
 
 /** Several elements of one frame made addressable by id at once, in one annotation write
- *  (actions.stampElementIds): the boot backfill of comments anchored before element ids. Answers
- *  each selector's id, or that it is lost or failed; nothing for a frame being streamed into.
- *  Saved and shown when its operation commits, as every write. */
+ *  (actions.stampElementIds): the boot backfill of comments anchored before element ids, and
+ *  `doop.ensureElementIds`. Answers each selector's id, or that it is lost or failed; nothing for
+ *  a frame being streamed into. Like `stamp-element-id`, a sub-commit that answers once the frame
+ *  carrying the ids is stored; `by` is who the room is told stamped them. */
 export type StampElementIdsCommand = {
   type: 'stamp-element-ids'
   frameId: string
   selectors: string[]
+  by: string
 }
 
 /** The next chunk of a stream into a frame (actions.appendFrameHtml): `start` begins it,
@@ -666,7 +668,7 @@ const local = {
     actions.restoreFrameVersion(command.frameId, command.versionId, command.actor),
   'stamp-element-id': (_canvasId, command) =>
     actions.ensureElementId(command.frameId, command.selector, command.by, command.like),
-  'stamp-element-ids': (_canvasId, command) => actions.stampElementIds(command.frameId, command.selectors),
+  'stamp-element-ids': (_canvasId, command) => actions.stampElementIds(command.frameId, command.selectors, command.by),
 } satisfies {
   [Type in CanvasWrite['type']]: (canvasId: string, command: Extract<CanvasWrite, { type: Type }>) => unknown
 }
