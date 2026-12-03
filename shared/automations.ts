@@ -1,3 +1,4 @@
+import type { ZodIssue, ZodType } from 'zod'
 import { AGENT_ROLES, DEFAULT_ROLE_ID, normalizePipeline, roleById, type Roster } from './agents.ts'
 import { isAgentHandle } from './customAgents.ts'
 import type { FrameApproval } from './types.ts'
@@ -40,21 +41,13 @@ export interface PullStep {
 
 export type AutomationTrigger = { type: 'schedule' } | { type: 'approval'; canvasId: string }
 
-export interface SlackStep {
+/** A step an integration runs: `type` is the integration's id, and the fields
+ *  past `canvasId` are its own, checked by that integration (`StepRules`). */
+export interface IntegrationStep {
   id: string
-  type: 'slack'
+  type: string
   canvasId: string
-  channelId: string
-  message: string
-}
-
-export interface LinearStep {
-  id: string
-  type: 'linear'
-  canvasId: string
-  teamId: string
-  title: string
-  description: string
+  [field: string]: unknown
 }
 
 export interface AgentStep {
@@ -68,7 +61,36 @@ export interface AgentStep {
   canvasId: string
 }
 
-export type Step = PullStep | AgentStep | SlackStep | LinearStep
+export type Step = PullStep | AgentStep | IntegrationStep
+
+/* An integration step's `type` is any string, so comparing `type` cannot tell
+   a pull or an agent task from one: these can. They take an example's steps too. */
+
+export function isPullStep<S extends { type: string }>(step: S): step is Extract<S, { type: 'pull' }> {
+  return step.type === 'pull'
+}
+
+export function isAgentStep<S extends { type: string }>(step: S): step is Extract<S, { type: 'agent' }> {
+  return step.type === 'agent'
+}
+
+/** What the shared step rules (`normalizeSteps`, `incompleteReason`) need
+ *  from the integration a step names. */
+interface IntegrationStepRules {
+  /** checks and cleans the step's own fields (all but `id`, `type` and
+   *  `canvasId`) as an automation is saved; what it outputs is stored */
+  schema?: ZodType<Record<string, unknown>>
+  /** why the step cannot run yet; undefined when it can */
+  incomplete?(step: IntegrationStep): string | undefined
+}
+
+/** The rules for the integration a step type names, undefined for a type no
+ *  integration runs. `shared/` cannot reach the integrations, so each side
+ *  looks them up in its own registry: the server in `extensions`, the browser
+ *  in `clientIntegrations` (each one's `automationStep`). */
+export type StepRules = (type: string) => IntegrationStepRules | undefined
+
+const NO_INTEGRATIONS: StepRules = () => undefined
 
 /** A durable run keeps the approved sources and the steps as they were at dispatch. */
 export interface ApprovedSource {
@@ -119,7 +141,6 @@ export interface Automation {
   updatedAt: number
 }
 
-const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'] as const
 const WEEKDAYS_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const
 
 export const MAX_STEPS = 6
@@ -139,10 +160,6 @@ export function normalizeTrigger(raw: unknown): AutomationTrigger | string {
 
 /* ------------------------------------------------------------------ */
 /* Schedule math                                                       */
-
-function pad(n: number): string {
-  return String(n).padStart(2, '0')
-}
 
 function isValidTimeZone(tz: string): boolean {
   try {
@@ -245,22 +262,6 @@ export function nextRunAt(schedule: Schedule, after: number): number {
   return after + 7 * 86_400_000
 }
 
-/** The clock as the viewer's locale shows it; falls back to 24h where Intl is missing. */
-function clockTime(hour: number, minute: number): string {
-  try {
-    return new Date(2000, 0, 1, hour, minute).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })
-  } catch {
-    return `${pad(hour)}:${pad(minute)}`
-  }
-}
-
-export function describeSchedule(s: Schedule): string {
-  const time = clockTime(s.hour, s.minute)
-  if (s.kind === 'daily') return `Every day at ${time}`
-  if (s.kind === 'weekdays') return `Weekdays at ${time}`
-  return `Every ${WEEKDAYS[s.weekday] ?? 'Monday'} at ${time}`
-}
-
 /* ------------------------------------------------------------------ */
 /* Validation                                                          */
 
@@ -296,9 +297,7 @@ function stepRoles(roles: unknown): string[] {
  *  has (built-in or custom) wins, else the default agent. */
 export function narrowStepRoles(steps: Step[], rosterOf: (canvasId: string) => Roster): Step[] {
   return steps.map((step) =>
-    step.type === 'agent'
-      ? { ...step, roles: normalizePipeline(step.roles, rosterOf(step.canvasId)).slice(0, 1) }
-      : step,
+    isAgentStep(step) ? { ...step, roles: normalizePipeline(step.roles, rosterOf(step.canvasId)).slice(0, 1) } : step,
   )
 }
 
@@ -306,36 +305,42 @@ function stepId(raw: unknown, index: number): string {
   return typeof raw === 'string' && /^[A-Za-z0-9_-]{1,24}$/.test(raw) ? raw : `s${index + 1}`
 }
 
-/** Shape-check the steps. Canvas ids are only validated for shape here — the
- *  server checks the owner can actually reach each one. */
-export function normalizeSteps(raw: unknown): Step[] | string {
+/** A step of a type that is not a pull or an agent task, its own fields
+ *  checked and cleaned by the schema of the integration it names. */
+function integrationStep(
+  s: Record<string, unknown>,
+  core: { id: string; canvasId: string },
+  rules: StepRules,
+): IntegrationStep | string {
+  const type = typeof s.type === 'string' ? s.type : ''
+  const schema = rules(type)?.schema
+  if (!schema) return 'each step must be a pull, agent task or a step an installed integration runs'
+  const { id: _id, type: _type, canvasId: _canvasId, ...fields } = s
+  const parsed = schema.safeParse(fields)
+  if (!parsed.success) return refusal(type, parsed.error.issues[0])
+  return { ...parsed.data, ...core, type }
+}
+
+/** "hub step room: Name a room" */
+function refusal(type: string, issue: ZodIssue | undefined): string {
+  const where = issue?.path.join('.')
+  return `${type} step${where ? ` ${where}` : ''}: ${issue?.message ?? 'not valid'}`
+}
+
+/** Shape-check the steps; `rules` checks the integrations' steps. Canvas ids
+ *  are only validated for shape here — the server checks the owner can
+ *  actually reach each one. */
+export function normalizeSteps(raw: unknown, rules: StepRules = NO_INTEGRATIONS): Step[] | string {
   if (!Array.isArray(raw)) return 'steps must be a list'
   if (raw.length > MAX_STEPS) return `at most ${MAX_STEPS} steps`
   const out: Step[] = []
-  raw.forEach((item, i) => {
+  for (const [i, item] of raw.entries()) {
     const s = (item ?? {}) as Record<string, unknown>
+    const id = stepId(s.id, i)
     const canvasId = typeof s.canvasId === 'string' ? s.canvasId.trim() : ''
-    const field = (key: string, max = MAX_PROMPT) => (typeof s[key] === 'string' ? s[key].trim().slice(0, max) : '')
-    if (s.type === 'slack') {
+    if (s.type === 'pull') {
       out.push({
-        id: stepId(s.id, i),
-        type: 'slack',
-        canvasId,
-        channelId: field('channelId', 100),
-        message: field('message'),
-      })
-    } else if (s.type === 'linear') {
-      out.push({
-        id: stepId(s.id, i),
-        type: 'linear',
-        canvasId,
-        teamId: field('teamId', 100),
-        title: field('title', 200),
-        description: field('description'),
-      })
-    } else if (s.type === 'pull') {
-      out.push({
-        id: stepId(s.id, i),
+        id,
         type: 'pull',
         provider: 'meta',
         accountId: typeof s.accountId === 'string' ? s.accountId.trim().slice(0, 40) : '',
@@ -344,7 +349,7 @@ export function normalizeSteps(raw: unknown): Step[] | string {
       })
     } else if (s.type === 'agent') {
       out.push({
-        id: stepId(s.id, i),
+        id,
         type: 'agent',
         title: typeof s.title === 'string' ? s.title.trim().slice(0, MAX_NAME) : '',
         prompt: typeof s.prompt === 'string' ? s.prompt.trim().slice(0, MAX_PROMPT) : '',
@@ -355,38 +360,46 @@ export function normalizeSteps(raw: unknown): Step[] | string {
         roles: stepRoles(s.roles),
         canvasId,
       })
+    } else {
+      const step = integrationStep(s, { id, canvasId }, rules)
+      if (typeof step === 'string') return step
+      out.push(step)
     }
-  })
-  if (out.length !== raw.length) return 'each step must be a pull, agent task, Slack message or Linear ticket'
+  }
   if (new Set(out.map((s) => s.id)).size !== out.length) return 'step ids must be unique'
   return out
 }
 
 /** Why a saved automation cannot run yet — shown inline, and the reason the
- *  scheduler skips it. Undefined = ready. */
-export function incompleteReason(steps: Step[], trigger?: AutomationTrigger): string | undefined {
+ *  scheduler skips it. Undefined = ready. An integration's step answers with
+ *  its own reason, from `rules`. */
+export function incompleteReason(
+  steps: Step[],
+  trigger?: AutomationTrigger,
+  rules: StepRules = NO_INTEGRATIONS,
+): string | undefined {
   if (trigger?.type === 'approval' && !trigger.canvasId) return 'Pick a canvas to watch for approvals'
   if (steps.length === 0) return 'Add a step'
   for (const s of steps) {
-    if (!s.canvasId) return 'Pick a canvas for every step'
-    if (s.type === 'pull' && !s.accountId) return 'Pick a Meta ad account'
-    if (s.type === 'agent' && !s.prompt) return 'Write what the agent should do'
-    if (s.type === 'slack' && !/^[CG][A-Z0-9]+$/.test(s.channelId)) return 'Enter a Slack channel ID'
-    if (s.type === 'slack' && !s.message) return 'Write a Slack message'
-    if (s.type === 'linear' && !s.teamId) return 'Choose a Linear team'
-    if (s.type === 'linear' && !s.title) return 'Write a Linear ticket title'
+    const reason = stepIncomplete(s, rules)
+    if (reason) return reason
   }
   return undefined
+}
+
+function stepIncomplete(s: Step, rules: StepRules): string | undefined {
+  if (!s.canvasId) return 'Pick a canvas for every step'
+  if (isPullStep(s)) return s.accountId ? undefined : 'Pick a Meta ad account'
+  if (isAgentStep(s)) return s.prompt ? undefined : 'Write what the agent should do'
+  const integration = rules(s.type)
+  if (!integration) return `The ${s.type} integration is not installed`
+  return integration.incomplete?.(s)
 }
 
 /* ------------------------------------------------------------------ */
 /* Examples                                                            */
 
-type ExampleStep =
-  | Omit<PullStep, 'id' | 'canvasId'>
-  | Omit<AgentStep, 'id' | 'canvasId'>
-  | Omit<SlackStep, 'id' | 'canvasId'>
-  | Omit<LinearStep, 'id' | 'canvasId'>
+type ExampleStep = Omit<PullStep, 'id' | 'canvasId'> | Omit<AgentStep, 'id' | 'canvasId'>
 
 export interface AutomationExample {
   id: string

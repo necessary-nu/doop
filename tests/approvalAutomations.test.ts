@@ -1,15 +1,10 @@
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest'
 import { eq } from 'drizzle-orm'
+import { z } from 'zod'
 import type { drizzle as pgliteDrizzle } from 'drizzle-orm/pglite'
 import { db } from '../server/db/index.ts'
-import {
-  automationApprovals,
-  automationRuns,
-  automations,
-  integrations,
-  slackInstallations,
-  tasks,
-} from '../server/db/schema.ts'
+import { automationApprovals, automationRuns, automations, integrations, tasks } from '../server/db/schema.ts'
+import { slackInstallations } from '../server/slack/schema.ts'
 import {
   advanceRun,
   createAutomation,
@@ -20,6 +15,7 @@ import {
   updateAutomation,
 } from '../server/automations.ts'
 import { store } from '../server/store.ts'
+import { extensions, type ServerExtension } from '../server/extensions.ts'
 import * as actions from '../server/actions.ts'
 import * as persist from '../server/db/persist.ts'
 import { consumeResidentTask } from '../server/allowance.ts'
@@ -466,4 +462,28 @@ it('bounds concurrent workflow delivery requests', async () => {
   }
   expect(peak).toBe(4)
   expect(sent).toHaveLength(8)
+})
+
+it('takes a step only from an integration that can run it, and calls a saved one it cannot run incomplete', async () => {
+  const half: ServerExtension = {
+    id: 'half-step',
+    automationStep: { schema: z.object({}) },
+    runAutomationAction: async () => ({ summary: 'ran' }),
+  }
+  extensions.push(half)
+  try {
+    const step = { id: 'half', type: 'half-step', canvasId: canvas.id }
+    const saved = await createAutomation(owner.id, { name: 'Half', steps: [step] })
+    expect(typeof saved).not.toBe('string')
+    delete half.runAutomationAction
+    expect(await createAutomation(owner.id, { name: 'Half', steps: [step] })).toBe(
+      'each step must be a pull, agent task or a step an installed integration runs',
+    )
+    expect(await runAutomation((saved as Automation).id)).toMatchObject({
+      status: 'failed',
+      error: 'The half-step integration is not installed',
+    })
+  } finally {
+    extensions.splice(extensions.indexOf(half), 1)
+  }
 })

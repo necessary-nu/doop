@@ -4,9 +4,22 @@ import { RoleMark } from './RoleMark'
 import { BrandMark } from './ui/brand-mark'
 import { Dot } from './ui/dot'
 import { CheckIcon, ClockIcon } from './ui/icons'
+import { ErrorBoundary } from './ui/error-boundary'
 import { cn } from '@/lib/utils'
-import { clientIntegrations } from '../integrations'
-import type { AutomationExample, Schedule } from '../../shared/automations'
+import { automationStepIncomplete, clientIntegrations } from '../integrations'
+import {
+  incompleteReason,
+  isAgentStep,
+  isPullStep,
+  type AgentStep,
+  type AutomationExample,
+  type AutomationTrigger,
+  type IntegrationStep,
+  type PullStep,
+  type Schedule,
+  type Step,
+  type StepRules,
+} from '../../shared/automations'
 import { getLocale, useT, type PlainMessageKey, type Translate } from '@/lib/i18n'
 
 /**
@@ -65,10 +78,12 @@ export function ApprovalTile({ size = 24 }: { size?: number }) {
   )
 }
 
-type MarkStep = { type: 'pull'; provider?: string } | { type: 'agent'; roles: string[] } | { type: 'slack' | 'linear' }
+/** What a chain's mark needs of a step, saved or an example's. */
+type MarkStep = Pick<PullStep, 'type' | 'provider'> | Pick<AgentStep, 'type' | 'roles'> | Pick<IntegrationStep, 'type'>
 
 /** The chain that summarises an automation: clock, then a Meta tile per
- *  pull and a role mark per agent, joined by short dashes when `joined`. */
+ *  pull, a role mark per agent and an integration's tile per step it runs,
+ *  joined by short dashes when `joined`. */
 export function StepChain({
   steps,
   size = 26,
@@ -86,11 +101,9 @@ export function StepChain({
     approval ? <ApprovalTile key="approval" size={size} /> : <ClockTile key="clock" size={size} />,
   ]
   steps.forEach((s, i) => {
-    if (s.type === 'pull')
+    if (isPullStep(s))
       marks.push(<PullMark key={`p${i}`} provider={s.provider} size={size} className="border border-line bg-surface" />)
-    else if (s.type === 'slack' || s.type === 'linear')
-      marks.push(<PullMark key={`d${i}`} provider={s.type} size={size} />)
-    else if (s.type === 'agent')
+    else if (isAgentStep(s))
       marks.push(
         <span key={`a${i}`} className="flex">
           {s.roles.map((id, j) => (
@@ -105,6 +118,7 @@ export function StepChain({
           ))}
         </span>,
       )
+    else marks.push(<PullMark key={`d${i}`} provider={s.type} size={size} />)
   })
   const dash = <span className="h-px w-3 flex-none bg-line" aria-hidden />
   return (
@@ -189,20 +203,24 @@ export function weekdayShort(weekday: number): string {
 }
 
 /* incompleteReason (shared with the server) answers in English; the screens
-   say it in the app's language, and show anything unknown as it came */
+   say it in the app's language, and show anything unknown as it came: an
+   integration's own reason is already in the app's language */
 const INCOMPLETE_LABEL: Record<string, PlainMessageKey> = {
   'Pick a canvas to watch for approvals': 'automations.incompleteApprovalCanvas',
   'Add a step': 'automations.incompleteAddStep',
   'Pick a canvas for every step': 'automations.incompleteStepCanvas',
   'Pick a Meta ad account': 'automations.incompleteMetaAccount',
   'Write what the agent should do': 'automations.incompleteAgentPrompt',
-  'Enter a Slack channel ID': 'automations.incompleteSlackChannel',
-  'Write a Slack message': 'automations.incompleteSlackMessage',
-  'Choose a Linear team': 'automations.incompleteLinearTeam',
-  'Write a Linear ticket title': 'automations.incompleteLinearTitle',
 }
 
-export function incompleteText(t: Translate, reason: string): string {
+/** Why the automation cannot run yet, in the app's language; undefined when it can. */
+export function incompleteText(t: Translate, steps: Step[], trigger?: AutomationTrigger): string | undefined {
+  const rules: StepRules = (type) => {
+    const integration = clientIntegrations().find((i) => i.id === type)
+    return integration?.automationStep && { incomplete: (saved) => automationStepIncomplete(integration, saved, t) }
+  }
+  const reason = incompleteReason(steps, trigger, rules)
+  if (!reason) return undefined
   const key = INCOMPLETE_LABEL[reason]
   return key ? t(key) : reason
 }
@@ -247,12 +265,11 @@ export function exampleBlurb(t: Translate, example: AutomationExample): string {
 
 /** The pulling integration's mark. Meta's without a provider (older rows),
  *  a registered integration's own tile, and a neutral paper tile for one
- *  that registered none — never another integration's logo. */
+ *  that registered none, or whose tile fails to draw — never another
+ *  integration's logo. */
 export function PullMark({ provider, size = 24, className }: { provider?: string; size?: number; className?: string }) {
   if (!provider || provider === 'meta') return <MetaTile size={size} className={className} />
-  const Tile = clientIntegrations.find((i) => i.id === provider)?.Tile
-  if (Tile) return <Tile size={size} className={className} />
-  return (
+  const neutral = (
     <span
       className={cn('inline-grid flex-none place-items-center bg-paper-deep font-mono text-ink-soft', className)}
       style={{ width: size, height: size, borderRadius: Math.round(size * 0.29), fontSize: Math.round(size * 0.45) }}
@@ -260,5 +277,12 @@ export function PullMark({ provider, size = 24, className }: { provider?: string
     >
       {provider.slice(0, 1).toUpperCase()}
     </span>
+  )
+  const Tile = clientIntegrations().find((i) => i.id === provider)?.Tile
+  if (!Tile) return neutral
+  return (
+    <ErrorBoundary fallback={() => neutral}>
+      <Tile size={size} className={className} />
+    </ErrorBoundary>
   )
 }

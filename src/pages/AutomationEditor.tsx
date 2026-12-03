@@ -1,4 +1,10 @@
-import { clientIntegrations } from '../integrations'
+import {
+  automationStepBlurb,
+  automationStepTitle,
+  clientIntegrations,
+  integrationConnected,
+  newAutomationStepFields,
+} from '../integrations'
 import { useEffect, useRef, useState } from 'react'
 import type { CanvasMeta } from '../../shared/types'
 import { AGENT_ROLES, roleById, roleName } from '../../shared/agents'
@@ -8,14 +14,14 @@ import {
   MAX_NAME,
   MAX_PROMPT,
   MAX_STEPS,
-  incompleteReason,
+  isAgentStep,
+  isPullStep,
   type AgentStep,
   type AutomationTrigger,
-  type SlackStep,
-  type LinearStep,
   type Automation,
   type AutomationExample,
   type AutomationRun,
+  type IntegrationStep,
   type PullStep,
   type Schedule,
   type Step,
@@ -43,6 +49,7 @@ import {
 import { RoleMark } from '../components/RoleMark'
 import { useSkillMenu } from '../components/SkillMenu'
 import { Button } from '../components/ui/button'
+import { ErrorBoundary, ErrorFallback } from '../components/ui/error-boundary'
 import { Input } from '../components/ui/input'
 import { Pressable } from '../components/ui/pressable'
 import { Textarea } from '../components/ui/textarea'
@@ -334,29 +341,12 @@ export function AutomationEditor({ automationId }: { automationId: string }) {
     })
   }
 
-  function addStep(kind: string) {
+  function addStep(make: NewStep) {
     if (!draft || draft.steps.length >= MAX_STEPS) return
-    const id = newStepId(draft.steps)
     /* a new step lands on the canvas the previous one worked on */
     const canvasId =
       draft.trigger.type === 'approval' ? draft.trigger.canvasId : (draft.steps[draft.steps.length - 1]?.canvasId ?? '')
-    const preset = AUTOMATION_EXAMPLES.find((e) => e.id === kind)?.steps[0]
-    const step: Step = preset
-      ? ({ ...preset, id, canvasId } as Step)
-      : kind === 'slack'
-        ? {
-            id,
-            type: 'slack',
-            canvasId,
-            channelId: '',
-            message: 'Approved designs are ready. Here are the designs and workflow results.',
-          }
-        : kind === 'linear'
-          ? { id, type: 'linear', canvasId, teamId: '', title: 'Follow up on approved designs', description: '' }
-          : kind === 'pull'
-            ? { id, type: 'pull', provider: 'meta', accountId: '', filter: 'active', canvasId }
-            : { id, type: 'agent', title: '', prompt: '', roles: ['doop'], canvasId }
-    setDraft({ ...draft, steps: [...draft.steps, step] })
+    setDraft({ ...draft, steps: [...draft.steps, make(newStepId(draft.steps), canvasId)] })
     setAdding(false)
   }
 
@@ -372,8 +362,7 @@ export function AutomationEditor({ automationId }: { automationId: string }) {
 
   const approvalCanvasId = draft?.trigger.type === 'approval' ? draft.trigger.canvasId : undefined
   const stepCanvases = approvalCanvasId === undefined ? canvases : canvases.filter((c) => c.id === approvalCanvasId)
-  const incompleteRaw = draft ? incompleteReason(draft.steps, draft.trigger) : undefined
-  const incomplete = incompleteRaw && incompleteText(t, incompleteRaw)
+  const incomplete = draft ? incompleteText(t, draft.steps, draft.trigger) : undefined
   const canRun = Boolean(automation && automation.enabled && !incomplete && !runningNow && !saving)
   const canRunRef = useRef(canRun)
   const runNowRef = useRef(runNow)
@@ -491,7 +480,7 @@ export function AutomationEditor({ automationId }: { automationId: string }) {
                 {draft.steps.map((step) => (
                   <div key={step.id} className="flex flex-col">
                     <Edge />
-                    {step.type === 'pull' ? (
+                    {isPullStep(step) ? (
                       <PullNode
                         step={step}
                         canvases={stepCanvases}
@@ -499,18 +488,18 @@ export function AutomationEditor({ automationId }: { automationId: string }) {
                         onChange={(patch) => patchStep(step.id, patch)}
                         onRemove={() => removeStep(step.id)}
                       />
-                    ) : step.type === 'slack' || step.type === 'linear' ? (
-                      <DeliveryNode
+                    ) : isAgentStep(step) ? (
+                      <AgentNode
                         step={step}
                         canvases={stepCanvases}
-                        integrations={integrations}
                         onChange={(patch) => patchStep(step.id, patch)}
                         onRemove={() => removeStep(step.id)}
                       />
                     ) : (
-                      <AgentNode
+                      <IntegrationNode
                         step={step}
                         canvases={stepCanvases}
+                        integrations={integrations}
                         onChange={(patch) => patchStep(step.id, patch)}
                         onRemove={() => removeStep(step.id)}
                       />
@@ -805,51 +794,32 @@ function CanvasPicker({
   )
 }
 
-function DeliveryNode({
+/** A step an integration runs: its tile and title, an offer to connect it
+ *  while it is not, its own fields (the integration's editor) and its canvas. */
+function IntegrationNode({
   step,
   canvases,
   integrations,
   onChange,
   onRemove,
 }: {
-  step: SlackStep | LinearStep
+  step: IntegrationStep
   canvases: CanvasMeta[]
   integrations: IntegrationsStatus | null
   onChange: (patch: Partial<Step>) => void
   onRemove: () => void
 }) {
   const t = useT()
-  const integration = clientIntegrations.find((i) => i.id === step.type)
-  const connected = !!integrations && !!integration?.isConnected(integrations)
-  const [teams, setTeams] = useState<{ id: string; name: string; key: string }[]>([])
-  const [teamsFailed, setTeamsFailed] = useState(false)
-  useEffect(() => {
-    if (step.type !== 'linear' || !connected) return
-    let canceled = false
-    api
-      .automationLinearTeams()
-      .then((list) => {
-        if (!canceled) {
-          setTeams(list)
-          setTeamsFailed(false)
-        }
-      })
-      .catch(() => {
-        if (!canceled) setTeamsFailed(true)
-      })
-    return () => {
-      canceled = true
-    }
-  }, [step.type, connected])
+  const integration = clientIntegrations().find((i) => i.id === step.type)
+  const connected = !!integration && integrationConnected(integration, integrations)
+  const Editor = integration?.automationStep?.Editor
   return (
     <div data-pan-node className={nodeCls}>
       <Port side="in" />
       <Port side="out" />
       <div className="flex items-center gap-2">
         <PullMark provider={step.type} />
-        <span className="text-copy font-semibold">
-          {step.type === 'slack' ? t('automations.postToSlack') : t('automations.createLinearTicket')}
-        </span>
+        <span className="text-copy font-semibold">{integration ? automationStepTitle(integration, t) : step.type}</span>
         <RemoveStep onRemove={onRemove} />
       </div>
       {integrations && !connected && (
@@ -857,60 +827,10 @@ function DeliveryNode({
           {t('automations.connectProvider', { name: integration?.name ?? step.type })}
         </Button>
       )}
-      {step.type === 'slack' ? (
-        <>
-          <Input
-            className="mt-2"
-            aria-label={t('automations.slackChannelLabel')}
-            placeholder={t('automations.slackChannelPlaceholder')}
-            value={step.channelId}
-            onChange={(e) => onChange({ channelId: e.target.value.trim() })}
-          />
-          <p className="mt-1 text-caption text-ink-faint">{t('automations.slackChannelHint')}</p>
-          <Textarea
-            className="mt-2"
-            aria-label={t('automations.slackMessageLabel')}
-            value={step.message}
-            maxLength={MAX_PROMPT}
-            onChange={(e) => onChange({ message: e.target.value })}
-          />
-        </>
-      ) : (
-        <>
-          <Select value={step.teamId} onValueChange={(teamId) => onChange({ teamId })}>
-            <SelectTrigger className="mt-2 w-full" size="sm" aria-label={t('automations.linearTeamLabel')}>
-              <SelectValue placeholder={t('automations.chooseTeam')} />
-            </SelectTrigger>
-            <SelectContent>
-              {teams.map((team) => (
-                <SelectItem key={team.id} value={team.id}>
-                  {team.name} · {team.key}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-          {teamsFailed && (
-            <p role="alert" className="mt-1 text-caption text-accent-ink">
-              {t('automations.loadTeamsFailed')}
-            </p>
-          )}
-          <Input
-            className="mt-2"
-            aria-label={t('automations.ticketTitleLabel')}
-            placeholder={t('automations.ticketTitlePlaceholder')}
-            value={step.title}
-            maxLength={200}
-            onChange={(e) => onChange({ title: e.target.value })}
-          />
-          <Textarea
-            className="mt-2"
-            aria-label={t('automations.ticketDescriptionLabel')}
-            placeholder={t('automations.ticketDescriptionPlaceholder')}
-            value={step.description}
-            maxLength={MAX_PROMPT}
-            onChange={(e) => onChange({ description: e.target.value })}
-          />
-        </>
+      {Editor && (
+        <ErrorBoundary fallback={(retry) => <ErrorFallback retry={retry} className="mt-2" />}>
+          <Editor step={step} connected={connected} onChange={onChange} />
+        </ErrorBoundary>
       )}
       <p className="mt-2 text-caption text-ink-faint">{t('automations.deliveryHint')}</p>
       <CanvasPicker
@@ -1111,9 +1031,12 @@ function AgentNode({
   )
 }
 
-/** The step slot: the two things a step can be, as tiles. It is the empty
+/** Makes a picked step, given its id and the canvas it lands on. */
+type NewStep = (id: string, canvasId: string) => Step
+
+/** The step slot: the things a step can be, as tiles. It is the empty
  *  automation's first slot and, later, what "+ Add step" opens in place. */
-function StepPicker({ onPick, onCancel }: { onPick: (kind: string) => void; onCancel?: () => void }) {
+function StepPicker({ onPick, onCancel }: { onPick: (make: NewStep) => void; onCancel?: () => void }) {
   const t = useT()
   const tile =
     'flex flex-col items-start gap-2 rounded-control border border-line bg-surface px-3 pb-[11px] pt-3 shadow-card transition-colors hover:border-ink-faint focus-visible:ring-2 focus-visible:ring-brand'
@@ -1139,28 +1062,67 @@ function StepPicker({ onPick, onCancel }: { onPick: (kind: string) => void; onCa
         )}
       </div>
       <div className="mt-3 grid grid-cols-2 gap-2">
-        {AUTOMATION_EXAMPLES.filter((e) => e.trigger === 'approval').map((e) => (
-          <Pressable focus="none" key={e.id} className={tile} onClick={() => onPick(e.id)}>
-            <RoleMark role={roleById('doop', AGENT_ROLES)} size={22} />
-            <b className="text-body font-medium">{exampleName(t, e)}</b>
-            <span className="text-caption text-ink-soft">{exampleBlurb(t, e)}</span>
-          </Pressable>
-        ))}
-        {(['linear', 'slack'] as const).map((provider) => (
-          <Pressable focus="none" key={provider} className={tile} onClick={() => onPick(provider)}>
-            <PullMark provider={provider} size={22} />
-            <b className="text-body font-medium">
-              {provider === 'linear' ? t('automations.createLinearTicket') : t('automations.postToSlack')}
-            </b>
-            <span className="text-caption text-ink-soft">{t('automations.shareResults')}</span>
-          </Pressable>
-        ))}
-        <Pressable focus="none" className={tile} autoFocus={!!onCancel} onClick={() => onPick('pull')}>
+        {AUTOMATION_EXAMPLES.filter((e) => e.trigger === 'approval').map((e) => {
+          const [preset] = e.steps
+          return (
+            preset && (
+              <Pressable
+                focus="none"
+                key={e.id}
+                className={tile}
+                onClick={() => onPick((id, canvasId) => ({ ...preset, id, canvasId }))}
+              >
+                <RoleMark role={roleById('doop', AGENT_ROLES)} size={22} />
+                <b className="text-body font-medium">{exampleName(t, e)}</b>
+                <span className="text-caption text-ink-soft">{exampleBlurb(t, e)}</span>
+              </Pressable>
+            )
+          )
+        })}
+        {clientIntegrations().map((integration) => {
+          const fields = newAutomationStepFields(integration)
+          const type = integration.id
+          return (
+            fields && (
+              <Pressable
+                focus="none"
+                key={type}
+                className={tile}
+                onClick={() => onPick((id, canvasId) => ({ ...fields, id, type, canvasId }))}
+              >
+                <PullMark provider={type} size={22} />
+                <b className="text-body font-medium">{automationStepTitle(integration, t)}</b>
+                <span className="text-caption text-ink-soft">{automationStepBlurb(integration, t)}</span>
+              </Pressable>
+            )
+          )
+        })}
+        <Pressable
+          focus="none"
+          className={tile}
+          autoFocus={!!onCancel}
+          onClick={() =>
+            onPick((id, canvasId) => ({
+              id,
+              type: 'pull',
+              provider: 'meta',
+              accountId: '',
+              filter: 'active',
+              canvasId,
+            }))
+          }
+        >
           <MetaTile size={22} />
           <b className="text-body font-semibold">Meta Ads</b>
           <span className="text-caption text-ink-soft">{t('automations.metaPullBlurb')}</span>
         </Pressable>
-        <Pressable focus="none" className={tile} onClick={() => onPick('agent')}>
+        <Pressable
+          focus="none"
+          className={tile}
+          onClick={() =>
+            onPick((id, canvasId) => ({ id, type: 'agent', title: '', prompt: '', roles: ['doop'], canvasId }))
+          }
+        >
           <span className="flex">
             {AGENT_ROLES.slice(0, 4).map((r, i) => (
               <RoleMark key={r.id} role={r} size={22} className={cn(i > 0 && '-ml-1.5 ring-[1.5px] ring-surface')} />
@@ -1229,8 +1191,7 @@ function RunsPanel({
   }
 
   const canvasName = (id: string | null) => (id ? canvases.find((c) => c.id === id)?.name : undefined)
-  const savedIncompleteRaw = incompleteReason(automation.steps, automation.trigger)
-  const savedIncomplete = savedIncompleteRaw && incompleteText(t, savedIncompleteRaw)
+  const savedIncomplete = incompleteText(t, automation.steps, automation.trigger)
 
   return (
     <Panel className="inset-y-3 right-3 w-[300px] max-lg:hidden">
@@ -1296,7 +1257,7 @@ function RunsPanel({
                   : automation.nextRunAt
                     ? t('automations.noRunsScheduled')
                     : t('automations.noRunsFinish')}
-                {!savedIncompleteRaw && (
+                {!savedIncomplete && (
                   <Button
                     variant="ghost"
                     size="sm"

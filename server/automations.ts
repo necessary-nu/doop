@@ -18,6 +18,8 @@ import {
   MAX_NAME,
   automationQueuedBy,
   incompleteReason,
+  isAgentStep,
+  isPullStep,
   nextRunAt,
   normalizeSchedule,
   narrowStepRoles,
@@ -28,6 +30,7 @@ import {
   type Automation,
   type AutomationRun,
   type Step,
+  type StepRules,
 } from '../shared/automations.ts'
 
 /** Workflows share one durable runner for schedules and design approvals.
@@ -41,6 +44,14 @@ const TICK_MS = 60_000
 const RUNS_PAGE = 20
 /** the number of runs kept per automation; older ones are pruned on write */
 const RUNS_KEEP = 100
+
+/** An integration's step is checked by that integration's `automationStep`, and only an integration
+ *  that can run the step (`runAutomationAction`) counts as installed for it: a step nothing runs is
+ *  refused when saved and keeps its automation off the schedule. */
+const stepRules: StepRules = (type) => {
+  const extension = extensions.find((e) => e.id === type)
+  return extension?.runAutomationAction ? extension.automationStep : undefined
+}
 
 /* ------------------------------------------------------------------ */
 /* Rows                                                                */
@@ -124,7 +135,8 @@ function scheduleNext(
   row: Pick<AutomationRow, 'enabled' | 'schedule' | 'steps' | 'trigger'>,
   after = Date.now(),
 ): number | null {
-  if (!row.enabled || row.trigger.type === 'approval' || incompleteReason(row.steps, row.trigger)) return null
+  if (!row.enabled || row.trigger.type === 'approval' || incompleteReason(row.steps, row.trigger, stepRules))
+    return null
   return nextRunAt(row.schedule, after)
 }
 
@@ -168,7 +180,7 @@ function parseInput(
   let steps: Step[]
   if (body.steps === undefined) steps = current?.steps ?? []
   else {
-    const parsed = normalizeSteps(body.steps)
+    const parsed = normalizeSteps(body.steps, stepRules)
     if (typeof parsed === 'string') return parsed
     steps = narrowStepRoles(parsed, (canvasId) => rosterFor(store.getCanvas(canvasId)))
   }
@@ -225,7 +237,8 @@ export async function updateAutomation(
     if (
       JSON.stringify(current.trigger) !== JSON.stringify(parsed.trigger) ||
       (!current.enabled && parsed.enabled) ||
-      (incompleteReason(current.steps, current.trigger) && !incompleteReason(parsed.steps, parsed.trigger))
+      (incompleteReason(current.steps, current.trigger, stepRules) &&
+        !incompleteReason(parsed.steps, parsed.trigger, stepRules))
     )
       patch.approvalSince = now
     const [row] = await tx.update(automations).set(patch).where(eq(automations.id, id)).returning()
@@ -462,7 +475,7 @@ export async function advanceRun(id: string): Promise<void> {
       const [row] = await db.select().from(automations).where(eq(automations.id, run.automationId))
       if (!row || !row.enabled) throw new StepError('The automation was turned off or deleted')
       if (await isBanned(row.ownerId)) throw new StepError('The automation owner’s account is suspended')
-      const incomplete = incompleteReason(state.steps)
+      const incomplete = incompleteReason(state.steps, undefined, stepRules)
       if (incomplete) throw new StepError(incomplete)
       const bad = checkCanvases(row.ownerId, state.steps)
       if (bad) throw new StepError(bad)
@@ -486,7 +499,7 @@ export async function advanceRun(id: string): Promise<void> {
           return
         }
         state.summaries.push(
-          `Completed ${step.type === 'agent' ? step.title || roleName(step.roles[0], rosterFor(store.getCanvas(step.canvasId))) : 'design task'}`,
+          `Completed ${isAgentStep(step) ? step.title || roleName(step.roles[0], rosterFor(store.getCanvas(step.canvasId))) : 'design task'}`,
         )
         for (const frameId of (task.frameIds ?? '').split(',').filter(Boolean)) {
           if (store.getFrame(frameId)?.canvasId === step.canvasId && state.links.length < 30)
@@ -496,11 +509,11 @@ export async function advanceRun(id: string): Promise<void> {
       } else {
         state.dispatching = true
         if (!(await save({ state }))) throw new StepError('The automation was stopped before dispatch')
-        if (step.type === 'agent') {
+        if (isAgentStep(step)) {
           await queueAgent(row, run, state, step)
           return
         }
-        if (step.type === 'pull') {
+        if (isPullStep(step)) {
           state.summaries.push(
             await runPull(row, step, `${(await getUserName(row.ownerId)) ?? 'Automation'} · ${row.name}`),
           )
@@ -566,7 +579,7 @@ export async function runAutomation(
     if (opts.scheduled && row.trigger.type !== 'schedule') return undefined
     const sources: ApprovedSource[] = []
     if (row.trigger.type === 'approval') {
-      if (incompleteReason(row.steps, row.trigger)) return undefined
+      if (incompleteReason(row.steps, row.trigger, stepRules)) return undefined
       const canvas = store.getCanvas(row.trigger.canvasId)
       if (!canvas || !hasDurableCanvasAccess(row.ownerId, canvas)) return undefined
       const receipts = await tx
