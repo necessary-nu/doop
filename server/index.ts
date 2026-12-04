@@ -140,6 +140,7 @@ import { customProvidersEnabled } from './customProviderFetch.ts'
 import { customProvidersRouter, modelAccountsRouter } from './routes/modelAccounts.ts'
 import { setStoredDefault } from './agentDefaults.ts'
 import { exceedsCardTargetLimit, MAX_CARD_TARGETS } from '../shared/cardScope.ts'
+import { isAutomationCard } from '../shared/automations.ts'
 import { isRunnerProvider } from '../shared/agentRunner.ts'
 import { mentionedRole } from '../shared/agents.ts'
 import { hydrateCustomAgents, rosterFor, teamOfCanvas } from './customAgents.ts'
@@ -3650,7 +3651,7 @@ app.post('/api/comments/:id/retry', async (req, res) => {
   if (!gate.ok) {
     return res.status(403).json({ error: 'resident_limit', used: gate.used, limit: gate.limit })
   }
-  res.json(actions.retryComment(req.params.id, req.user!.name))
+  res.json(actions.retryComment(req.params.id, req.user!.name, req.user!.id))
 })
 
 /* Import one page immediately, or discover + import a user-reviewed set of
@@ -3807,11 +3808,16 @@ app.post('/api/canvases/:canvasId/cards/:id/done', (req, res) => {
 
 app.post('/api/canvases/:canvasId/cards/:id/retry', async (req, res) => {
   if (!requireCanvas(req, res, req.params.canvasId, 'edit')) return
+  const existing = actions.getTasks(req.params.canvasId).find((t) => t.id === req.params.id && t.queuedBy)
+  if (!existing) return res.status(404).json({ error: 'card not found' })
+  if ((existing.kind || isAutomationCard(existing)) && existing.queuedByUserId !== req.user!.id) {
+    return res.status(403).json({ error: 'only the person who started this card can retry it' })
+  }
   const gate = await allowance.consumeResidentTask(req.user!.id)
   if (!gate.ok) {
     return res.status(403).json({ error: 'resident_limit', used: gate.used, limit: gate.limit })
   }
-  const card = actions.retryCard(req.params.canvasId, req.params.id, req.user!.name)
+  const card = actions.retryCard(req.params.canvasId, req.params.id, req.user!.name, req.user!.id)
   if (!card) return res.status(404).json({ error: 'card not found' })
   res.json(card)
 })
@@ -3846,7 +3852,7 @@ app.post('/api/feedback/:id/retry', async (req, res) => {
   if (!gate.ok) {
     return res.status(403).json({ error: 'resident_limit', used: gate.used, limit: gate.limit })
   }
-  res.json(actions.retryTaskFeedback(req.params.id, req.user!.name))
+  res.json(actions.retryTaskFeedback(req.params.id, req.user!.name, req.user!.id))
 })
 
 app.get('/api/frames/:id/screenshot.png', async (req, res) => {

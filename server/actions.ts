@@ -811,12 +811,16 @@ export function completeTaskFeedback(feedbackId: string): TaskFeedback | undefin
   return undefined
 }
 
-export function retryTaskFeedback(feedbackId: string, by: string): TaskFeedback | undefined {
+export function retryTaskFeedback(feedbackId: string, by: string, byUserId?: string): TaskFeedback | undefined {
   for (const [canvasId, list] of feedbackLog) {
     const feedback = list.find((f) => f.id === feedbackId)
     if (!feedback) continue
     if (!feedback.failedAt) return feedback
     edit(feedback)
+    if (byUserId && feedback.fromUserId !== byUserId) {
+      feedback.fromUserId = byUserId
+      delete feedback.runner
+    }
     delete feedback.deliveredAt
     delete feedback.claimedBy
     delete feedback.completedAt
@@ -1417,12 +1421,13 @@ export function failComment(commentId: string, reason: string): ElementComment |
   return undefined
 }
 
-export function retryComment(commentId: string, by: string): ElementComment | undefined {
+export function retryComment(commentId: string, by: string, byUserId?: string): ElementComment | undefined {
   for (const [canvasId, list] of commentLog) {
     const comment = list.find((c) => c.id === commentId)
     if (!comment || comment.resolvedAt) continue
     if (!comment.failedAt) return comment
     edit(comment)
+    if (byUserId && comment.fromUserId !== byUserId) comment.fromUserId = byUserId
     delete comment.claimedBy
     delete comment.claimedAt
     delete comment.failedAt
@@ -1988,11 +1993,16 @@ export function stopCard(canvasId: string, cardId: string, by: string): AgentTas
   return card
 }
 
-export function retryCard(canvasId: string, cardId: string, by: string): AgentTask | undefined {
+export function retryCard(canvasId: string, cardId: string, by: string, byUserId?: string): AgentTask | undefined {
   const card = (taskLog.get(canvasId) ?? []).find((t) => t.id === cardId && t.queuedBy)
   if (!card || card.endedAt) return card
   if (!card.failedAt) return card
   edit(card).agentName = ''
+  if (byUserId && card.queuedByUserId !== byUserId) {
+    card.queuedByUserId = byUserId
+    card.queuedBy = by
+    delete card.runner
+  }
   delete card.agentKey
   delete card.claimedAt
   delete card.failedAt
