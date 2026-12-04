@@ -9,6 +9,7 @@ import { webhooks as table } from './db/schema.ts'
 import { store } from './store.ts'
 import { hasDurableCanvasAccess } from './access.ts'
 import { isBanned } from './auth.ts'
+import { fetchResolvedPublicUrl, isPrivateIp, type PublicAddress } from './publicUrl.ts'
 import { canvasLink, commentLink, frameLink, settingsLink } from './links.ts'
 import * as authSchema from './db/auth-schema.ts'
 import { mailerConfigured, sendMail } from './mailer.ts'
@@ -95,44 +96,32 @@ export async function hydrateWebhooks(): Promise<void> {
 const PRIVATE_MSG =
   'that address is private to the server’s own network — the operator can allow it with WEBHOOK_ALLOW_PRIVATE_URLS=true'
 
-function privateV4(ip: string): boolean {
-  const [a = 0, b = 0] = ip.split('.').map(Number)
-  if (a === 0 || a === 10 || a === 127) return true
-  if (a === 172 && b >= 16 && b <= 31) return true
-  if (a === 192 && b === 168) return true
-  if (a === 169 && b === 254) return true
-  if (a === 100 && b >= 64 && b <= 127) return true
-  return false
-}
-
-/** Loopback, link-local, unique-local, carrier-grade NAT and RFC 1918 — the
- *  addresses a webhook must not reach from inside the deployment. Anything
- *  that is not an IP literal counts as private: it is not an address. */
+/** Loopback, link-local, unique-local, carrier-grade NAT, RFC 1918 and reserved
+ *  ranges — the addresses a webhook must not reach from inside the deployment.
+ *  Anything that is not an IP literal counts as private: it is not an address. */
 export function isPrivateAddress(ip: string): boolean {
   const version = isIP(ip)
-  if (version === 4) return privateV4(ip)
+  if (version === 4) return isPrivateIp(ip)
   if (version !== 6) return true
   const lower = ip.toLowerCase()
-  if (lower === '::' || lower === '::1') return true
-  /* IPv4-mapped, in both spellings: the WHATWG URL parser serialises
-     [::ffff:127.0.0.1] as [::ffff:7f00:1], so the dotted form alone would
-     wave a bracketed loopback through */
+  /* IPv4-mapped addresses carry an IPv4 target: screen that IPv4 against the
+     full private/reserved blocklist while allowing public IPv4-mapped literals */
   const dotted = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(lower)
-  if (dotted) return privateV4(dotted[1] ?? '')
+  if (dotted) return isPrivateIp(dotted[1] ?? '')
   const hex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(lower)
   if (hex) {
     const hi = parseInt(hex[1] ?? '0', 16)
     const lo = parseInt(hex[2] ?? '0', 16)
-    return privateV4(`${hi >> 8}.${hi & 0xff}.${lo >> 8}.${lo & 0xff}`)
+    return isPrivateIp(`${hi >> 8}.${hi & 0xff}.${lo >> 8}.${lo & 0xff}`)
   }
-  const first = parseInt(lower.split(':')[0] || '0', 16)
-  if ((first & 0xfe00) === 0xfc00) return true // fc00::/7
-  if ((first & 0xffc0) === 0xfe80) return true // fe80::/10
-  return false
+  return isPrivateIp(ip)
 }
 
 function hostOf(url: URL): string {
-  return url.hostname.replace(/^\[|\]$/g, '')
+  return url.hostname
+    .toLowerCase()
+    .replace(/\.$/, '')
+    .replace(/^\[|\]$/g, '')
 }
 
 /** Why a URL may not be a webhook target, or null when its syntax is fine.
@@ -149,24 +138,48 @@ export function urlProblem(raw: string): string | null {
   if (url.username || url.password) return 'credentials in the URL are not supported — use a secret path or header'
   if (allowPrivate()) return null
   const host = hostOf(url)
-  if (host === 'localhost' || host.endsWith('.localhost')) return PRIVATE_MSG
-  if (isIP(host) && isPrivateAddress(host)) return PRIVATE_MSG
+  const ipFamily = isIP(host)
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    (!ipFamily && !host.includes('.'))
+  )
+    return PRIVATE_MSG
+  if (ipFamily && isPrivateAddress(host)) return PRIVATE_MSG
   return null
+}
+
+async function resolvePublicWebhook(
+  raw: string,
+): Promise<{ problem: string } | { url: URL; addresses: PublicAddress[] }> {
+  const syntax = urlProblem(raw)
+  if (syntax) return { problem: syntax }
+  const url = new URL(raw)
+  const host = hostOf(url)
+  const family = isIP(host)
+  if (family === 4 || family === 6) return { url, addresses: [{ address: host, family }] }
+  let addresses: { address: string; family: number }[]
+  try {
+    addresses = await lookup(host, { all: true })
+  } catch {
+    return { problem: 'that host name does not resolve' }
+  }
+  if (!addresses.length) return { problem: 'that host name does not resolve' }
+  if (addresses.some((a) => isPrivateAddress(a.address))) return { problem: PRIVATE_MSG }
+  const pinned: PublicAddress[] = addresses.flatMap((a) =>
+    a.family === 4 || a.family === 6 ? [{ address: a.address, family: a.family }] : [],
+  )
+  if (!pinned.length) return { problem: 'that host name does not resolve' }
+  return { url, addresses: pinned }
 }
 
 export async function targetProblem(raw: string): Promise<string | null> {
   const syntax = urlProblem(raw)
   if (syntax || allowPrivate()) return syntax
-  const host = hostOf(new URL(raw))
-  if (isIP(host)) return null
-  let addresses: { address: string }[]
-  try {
-    addresses = await lookup(host, { all: true })
-  } catch {
-    return 'that host name does not resolve'
-  }
-  if (!addresses.length) return 'that host name does not resolve'
-  return addresses.some((a) => isPrivateAddress(a.address)) ? PRIVATE_MSG : null
+  const resolved = await resolvePublicWebhook(raw)
+  return 'problem' in resolved ? resolved.problem : null
 }
 
 /* ------------------------------------------------------------------ */
@@ -434,50 +447,53 @@ export function sign(secret: string, timestamp: number, body: string): string {
   return `sha256=${createHmac('sha256', secret).update(`${timestamp}.${body}`).digest('hex')}`
 }
 
-/** null = not sent and nothing to record: `stillWanted` said no after the
- *  lookup, which is where the owner may have lost the canvas meanwhile. */
 /** Remove every webhook belonging to a user (e.g. on self-service account deletion). */
 export async function dropUserWebhooks(userId: string): Promise<void> {
   await db.delete(table).where(eq(table.userId, userId))
   for (const [id, hook] of hooks) if (hook.userId === userId) hooks.delete(id)
 }
 
+/** null = not sent and nothing to record: `stillWanted` said no after the
+ *  lookup, which is where the owner may have lost the canvas meanwhile. */
 async function post(
   hook: WebhookRecord,
   payload: Record<string, unknown>,
   stillWanted: () => Promise<boolean> = async () => true,
 ): Promise<WebhookDeliveryResult | null> {
-  const problem = await targetProblem(hook.url)
-  if (problem) return { ok: false, status: null, error: problem }
+  const resolved = allowPrivate() ? null : await resolvePublicWebhook(hook.url)
+  if (resolved && 'problem' in resolved) return { ok: false, status: null, error: resolved.problem }
+  if (allowPrivate()) {
+    const syntax = urlProblem(hook.url)
+    if (syntax) return { ok: false, status: null, error: syntax }
+  }
   if (!(await stillWanted())) return null
   const body = JSON.stringify(payload)
   const timestamp = Date.now()
+  const init = {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'user-agent': USER_AGENT,
+      'x-doop-event': String(payload.type),
+      'x-doop-delivery': String(payload.id),
+      'x-doop-timestamp': String(timestamp),
+      'x-doop-signature': sign(hook.secret, timestamp, body),
+    },
+    body,
+    redirect: 'manual' as const,
+    signal: AbortSignal.timeout(TIMEOUT_MS),
+  }
   try {
-    const res = await fetch(hook.url, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        'user-agent': USER_AGENT,
-        'x-doop-event': String(payload.type),
-        'x-doop-delivery': String(payload.id),
-        'x-doop-timestamp': String(timestamp),
-        'x-doop-signature': sign(hook.secret, timestamp, body),
-      },
-      body,
-      redirect: 'manual',
-      signal: AbortSignal.timeout(TIMEOUT_MS),
-    })
+    const res = resolved ? await fetchResolvedPublicUrl(resolved, init) : await fetch(hook.url, init)
     await res.body?.cancel().catch(() => {})
     if (res.ok) return { ok: true, status: res.status }
     const redirected = res.status >= 300 && res.status < 400
     return { ok: false, status: res.status, error: redirected ? 'redirects are not followed' : `HTTP ${res.status}` }
   } catch (err) {
     const message =
-      err instanceof Error
-        ? err.name === 'TimeoutError'
-          ? `no response within ${TIMEOUT_MS / 1000}s`
-          : err.message
-        : String(err)
+      err instanceof Error && err.name === 'TimeoutError'
+        ? `no response within ${TIMEOUT_MS / 1000}s`
+        : 'could not reach webhook endpoint'
     return { ok: false, status: null, error: message }
   }
 }

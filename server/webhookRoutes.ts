@@ -1,6 +1,7 @@
 import { Router, type NextFunction, type Request, type Response } from 'express'
 import { z } from 'zod'
 import { WEBHOOK_EVENTS } from '../shared/webhooks.ts'
+import { rateLimiter } from './rateLimit.ts'
 import {
   WebhookInputError,
   createWebhook,
@@ -15,6 +16,7 @@ import {
  *  The /api session gate upstream means impersonating admins can look but
  *  not change anything. */
 export const webhooksRouter = Router()
+const webhookTests = rateLimiter({ limit: 10, windowMs: 60_000 })
 
 const events = z.array(z.enum(WEBHOOK_EVENTS)).min(1)
 const createSchema = z.object({ url: z.string().trim().min(1), events })
@@ -84,6 +86,10 @@ webhooksRouter.post(
 webhooksRouter.post(
   '/:id/test',
   handle(async (req, res) => {
+    if (!webhookTests.take(req.user!.id)) {
+      res.status(429).json({ error: 'too many webhook tests — wait a minute' })
+      return
+    }
     const result = await testWebhook(req.user!.id, req.params.id)
     if (!result) res.status(404).json({ error: 'webhook not found' })
     else res.json(result)
