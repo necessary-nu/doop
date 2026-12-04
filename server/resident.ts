@@ -64,7 +64,7 @@ import {
 } from './componentActions.ts'
 import { activeComponents, type ComponentDef } from '../shared/components.ts'
 import { isAutomationCard } from '../shared/automations.ts'
-import { getUserName } from './auth.ts'
+import { getUserName, isBanned } from './auth.ts'
 import { settleForRead } from './propagation.ts'
 import {
   type CheckState,
@@ -361,6 +361,8 @@ interface RunState extends CheckState {
   /** some of the run's work was queued by an automation: such a run never sets approval,
    *  which would sign off its own output and could start the automation again */
   automated?: boolean
+  /** re-checked before tool calls to catch access revocation or account bans mid-run */
+  checkAccess?: () => Promise<boolean>
 }
 
 /** A run's state before its first turn: nothing written, checked or answered yet. A
@@ -573,6 +575,24 @@ async function runAgent(canvasId: string, agentName: string, stalled: Set<string
   /* the run claims only work that agrees on the connection: a card sent to
      the Claude Plan and one sent to ChatGPT are two runs */
   const runnerFilter = runnerKey(runner)
+  /* A requester who was banned or lost edit access while their work sat in the
+     queue must not have their work run or their model billed. */
+  const actor = actions.resolveActor({ name: role.name, kind: 'agent' })
+  const checkRequesterAccess = async () => {
+    if (!payer) return true
+    return canEditCanvas(payer, canvasId) && !(await isBanned(payer))
+  }
+  if (payer && !(await checkRequesterAccess())) {
+    const reason = 'Your access to this canvas changed — work stopped.'
+    for (const f of actions.takeResidentFeedbackFor(canvasId, role.name, payer, runnerFilter))
+      actions.failTaskFeedback(f.id, reason)
+    for (const c of actions.takeAgentCommentsFor(canvasId, role.name, payer, runnerFilter))
+      actions.failComment(c.id, reason)
+    for (const c of actions.takeQueuedCardsFor(canvasId, role.name, payer, runnerFilter))
+      actions.failCard(canvasId, c.id, reason)
+    stalled.add(key)
+    return 'ran'
+  }
   /* Only work that predates per-user attribution falls back to the canvas
      owner — a real requester never bills a collaborator or the owner. */
   const canvasOwner = store.getCanvas(canvasId)?.ownerId
@@ -585,7 +605,6 @@ async function runAgent(canvasId: string, agentName: string, stalled: Set<string
      can still reach this point without a payable account — queued before the
      account was disconnected, or before metering tightened — and it must
      fail visibly with a fix, not crash on a key that was never meant to pay. */
-  const actor = actions.resolveActor({ name: role.name, kind: 'agent' })
   if (!model.userId && RESIDENT_TASK_LIMIT <= 0) {
     const reason =
       'The Doop Agent needs a connected account — connect your ChatGPT subscription or an OpenAI, OpenRouter, Gemini, DeepSeek, Kimi or Claude API key in Settings, then retry.'
@@ -800,6 +819,7 @@ async function runAgent(canvasId: string, agentName: string, stalled: Set<string
       /* a run about a comment delivers on that comment's page */
       ...(comments[0] ? { placement: placementFor(comments[0], canvas) } : {}),
       automated: cards.some(isAutomationCard),
+      ...(payer ? { checkAccess: checkRequesterAccess } : {}),
     })
     let refused = false
     let crashed = false
@@ -997,6 +1017,11 @@ async function runAgent(canvasId: string, agentName: string, stalled: Set<string
       } else
         for (let turn = 0; turn < maxTurns && Date.now() < deadline; turn++) {
           if (canceled()) return 'ran'
+          if (!(await checkRequesterAccess())) {
+            doopReason = 'Your access to this canvas changed — work stopped.'
+            crashed = true
+            break
+          }
           /* the status showing when the connection dropped, so a recovered
              run picks its narration back up instead of staying "reconnecting" */
           let interruptedStatus: string | undefined
@@ -1999,6 +2024,12 @@ export async function execTool(
   /* a read of another canvas goes only where the person the run works for can look */
   const elsewhere = checked.ok ? canvasReadElsewhere(block.name, block.input, canvasId) : undefined
   const reader = readerOf(runState)
+  if (
+    (runState.requesterId && !canEditCanvas(runState.requesterId, canvasId)) ||
+    (runState.checkAccess && !(await runState.checkAccess()))
+  ) {
+    return fail('Your access to this canvas changed — work stopped.')
+  }
   const outOfReach = !!elsewhere && !(reader && canReadCanvas(reader, elsewhere))
   /* one tool call is one operation, as over MCP: a work budget of its own (server/workBudget.ts) */
   const answered = !checked.ok

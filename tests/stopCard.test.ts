@@ -5,6 +5,7 @@ import type { AgentTurnRequest } from '../server/agentModel.ts'
 const mocks = vi.hoisted(() => ({ pickModel: vi.fn() }))
 
 vi.mock('../server/db/persist.ts', () => ({
+  saveCanvas: () => {},
   saveTask: () => {},
   saveFeedback: () => {},
   saveComment: () => {},
@@ -16,12 +17,17 @@ vi.mock('../server/agentModel.ts', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../server/agentModel.ts')>()),
   pickModel: mocks.pickModel,
 }))
+vi.mock('../server/auth.ts', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../server/auth.ts')>()),
+  isBanned: async () => false,
+}))
 
 const actions = await import('../server/actions.ts')
+const { store } = await import('../server/store.ts')
 const { DEFAULT_ROLE_ID, roleName } = await import('../shared/agents.ts')
 
 const AGENT = roleName(DEFAULT_ROLE_ID)
-const CANVAS = 'canvas-stop'
+const CANVAS = store.createCanvas('Stop', 'ann').id
 
 function card(id: string): AgentTask {
   return {
