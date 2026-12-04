@@ -18,6 +18,13 @@ class CopiesBusyError extends Error {
   }
 }
 
+/** Caller exceeded the per-address cache-miss fetch limit. */
+class CopiesRateLimitedError extends Error {
+  constructor(provider: string) {
+    super(`${provider} fetch rate limit exceeded`)
+  }
+}
+
 export interface CopyOptions {
   /** the source: the bucket folder, and the name in logs */
   provider: 'iconify' | 'pexels'
@@ -82,18 +89,31 @@ export function hostedCopies(options: CopyOptions) {
       throw new Error(`${options.provider} fetch returned no ${mime}`)
     const declared = Number(res.headers.get('content-length'))
     if (declared > options.maxBytes) throw new Error(`${options.provider} image is too large`)
-    const body = Buffer.from(await res.arrayBuffer())
-    if (body.length > options.maxBytes) throw new Error(`${options.provider} image is too large`)
-    return body
+    if (!res.body) return Buffer.alloc(0)
+    const reader = res.body.getReader()
+    const chunks: Uint8Array[] = []
+    let total = 0
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      total += value.byteLength
+      if (total > options.maxBytes) {
+        await reader.cancel().catch(() => {})
+        throw new Error(`${options.provider} image is too large`)
+      }
+      chunks.push(value)
+    }
+    return Buffer.concat(chunks)
   }
 
   /** The bucket's copy, else the source's (stored for next time). A bucket that fails is skipped, not fatal. */
-  async function load(url: string): Promise<Copy | null> {
+  async function load(url: string, allowMiss?: () => boolean): Promise<Copy | null> {
     const type = typeOf(url)
     if (!type) return null
     const key = `${options.provider}/${createHash('sha256').update(url).digest('hex')}.${type.ext}`
     const stored = await storage.getObject(key).catch(() => null)
     if (stored) return { body: stored, mime: type.mime }
+    if (allowMiss && !allowMiss()) throw new CopiesRateLimitedError(options.provider)
     const body = await limited(() => fetchSource(url, type.mime))
     if (!body) return null
     await storage
@@ -103,7 +123,7 @@ export function hostedCopies(options: CopyOptions) {
   }
 
   /** One image, from memory, the bucket or its source; null when the source has no such image. */
-  async function get(url: string): Promise<Copy | null> {
+  async function get(url: string, opts?: { allowMiss?: () => boolean }): Promise<Copy | null> {
     const cached = cache.get(url)
     if (cached) {
       remember(url, cached)
@@ -111,7 +131,7 @@ export function hostedCopies(options: CopyOptions) {
     }
     let pending = inFlight.get(url)
     if (!pending) {
-      pending = load(url).finally(() => inFlight.delete(url))
+      pending = load(url, opts?.allowMiss).finally(() => inFlight.delete(url))
       inFlight.set(url, pending)
     }
     const copy = await pending
@@ -137,6 +157,10 @@ export async function sendCopy(res: Response, loading: Promise<Copy | null>, cac
       res.set('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'")
     res.send(copy.body)
   } catch (error) {
+    if (error instanceof CopiesRateLimitedError) {
+      res.set('Retry-After', '60')
+      return res.status(429).end()
+    }
     if (error instanceof CopiesBusyError) {
       res.set('Retry-After', '2')
       return res.status(503).end()

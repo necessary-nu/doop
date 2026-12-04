@@ -1,6 +1,7 @@
 import type { Request, Response } from 'express'
 import { env } from './env.ts'
 import { hostedCopies, sendCopy } from './hostedCopies.ts'
+import { rateLimiter } from './rateLimit.ts'
 
 /**
  * Icons from search_icons, served from Doop: /icons/iconify/<prefix>/<name>.svg (the provider in the path, so another icon source
@@ -96,11 +97,14 @@ export function hostedIconSvg(src: URL): Promise<Buffer | null> | undefined {
   return upstream ? iconSvg(upstream) : Promise.resolve(null)
 }
 
+const iconMisses = rateLimiter({ limit: 120, windowMs: 60_000 })
+
 export async function serveIcon(req: Request, res: Response) {
   const { prefix, file } = req.params as { prefix: string; file: string }
   const upstream = upstreamFor(prefix, file, req.query)
   if (!upstream) return res.status(404).end()
-  await sendCopy(res, icons.get(upstream), 'public, max-age=604800')
+  const key = req.ip ?? 'unknown'
+  await sendCopy(res, icons.get(upstream, { allowMiss: () => iconMisses.take(key) }), 'public, max-age=604800')
 }
 
 /* the slash form and Iconify's colon form (`mdi:home.svg`); a query stays as written */
