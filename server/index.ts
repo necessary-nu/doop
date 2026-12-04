@@ -877,6 +877,12 @@ app.get('/i/:id.:ext', async (req, res) => {
      one frame's html when it starts (store.renderableFrame) */
   const frame = store.getFrame(id)
   if (!frame) return res.status(404).end()
+  const canvas = store.getCanvas(frame.canvasId)
+  const restrictedSharing = !!canvas && !workspaces.linkSharingAllowed(canvas.workspaceId)
+  if (restrictedSharing) {
+    const session = await auth.api.getSession({ headers: fromNodeHeaders(req.headers) }).catch(() => null)
+    if (!session || !canvasRole(session.user.id, canvas)) return res.status(404).end()
+  }
 
   /* ?element=<data-doop-id> or ?selector=<css>: one layer, cut from the render */
   const layer = layerRefFromQuery(req.query)
@@ -914,7 +920,7 @@ app.get('/i/:id.:ext', async (req, res) => {
   const { buf } = result
 
   res.set('Content-Type', ext === 'jpg' ? 'image/jpeg' : 'image/png')
-  res.set('Cache-Control', 'public, max-age=60')
+  res.set('Cache-Control', restrictedSharing ? 'private, no-store' : 'public, max-age=60')
   if (req.query.download !== undefined) {
     const safe = frame.name.replace(/[^\w\- ]+/g, '').trim() || 'frame'
     const part = layer ? ` ${'elementId' in layer ? layer.elementId : 'layer'}` : ''
