@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from 'node:crypto'
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import type Anthropic from '@anthropic-ai/sdk'
 import {
   CLI_AGENT_NAMES,
@@ -131,16 +131,24 @@ export class LocalAgentRuns {
 
   authorized(id: string, token: string): Run | undefined {
     const run = this.runs.get(id)
-    return run && !run.closing && !run.request.isCanceled?.() && run.deviceId && token === run.job.token
-      ? run
-      : undefined
+    if (!run || run.closing || run.request.isCanceled?.() || !run.deviceId) return undefined
+    const given = Buffer.from(token)
+    const expected = Buffer.from(run.job.token)
+    return given.length === expected.length && timingSafeEqual(given, expected) ? run : undefined
   }
 
-  async execute(id: string, token: string, name: string, input: Record<string, unknown>) {
+  async execute(
+    id: string,
+    token: string,
+    name: string,
+    input: Record<string, unknown>,
+    canExecute?: () => Promise<boolean>,
+  ) {
     const run = this.authorized(id, token)
     if (!run || !run.request.tools.some((tool) => tool.name === name)) throw new Error('Run or tool unavailable')
-    const result = run.tail.then(() => {
-      if (run.closing || run.request.isCanceled?.()) throw new Error('Run ended')
+    const result = run.tail.then(async () => {
+      if (run.closing || run.request.isCanceled?.() || (canExecute && !(await canExecute())))
+        throw new Error('Run ended')
       return run.request.execute({ type: 'tool_use', id: randomUUID(), name, input })
     })
     run.tail = result.catch(() => {})
