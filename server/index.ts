@@ -2136,8 +2136,9 @@ app.post('/api/canvases/:id/github', async (req, res) => {
     /* app mode: a signed pass from the install round-trip stands in for the
        token, binding the GitHub App installation to this canvas */
     let grants: githubApp.InstallationGrant[] | undefined
-    if (typeof req.body?.pass === 'string') {
-      grants = githubApp.redeemInstallPass(req.body.pass, c.id)
+    const pass = typeof req.body?.pass === 'string' ? req.body.pass : undefined
+    if (pass !== undefined) {
+      grants = githubApp.redeemInstallPass(pass, c.id, req.user!.id)
       if (!grants) return res.status(400).json({ error: 'the GitHub install handoff expired — connect again' })
     }
     const conn = await github.createConnection({
@@ -2148,6 +2149,7 @@ app.post('/api/canvases/:id/github', async (req, res) => {
       branch: typeof req.body?.branch === 'string' ? req.body.branch : undefined,
       createdBy: req.user!.id,
     })
+    if (pass !== undefined) githubApp.redeemInstallPass(pass, c.id, req.user!.id, { consume: true })
     res.json({ ...github.connectionInfo(conn), frames: github.importedFrameCount(c, conn.id) })
   } catch (e) {
     res.status(400).json({ error: e instanceof Error ? e.message : 'could not connect the repository' })
@@ -2196,24 +2198,31 @@ app.get('/api/github/app/setup', async (req, res) => {
   if (req.impersonatedBy) return res.status(403).json({ error: 'viewing as another user — read only' })
   const rawState = String(req.query.state ?? '')
   const code = String(req.query.code ?? '')
+  const userId = req.user!.id
+  const canConnect = (canvasId: string, stateUserId: string) => {
+    if (stateUserId !== userId) return false
+    const canvas = store.getCanvas(canvasId)
+    return !!canvas && hasDurableCanvasAccess(userId, canvas)
+  }
   /* failures land back on the canvas with a visible reason — a silent
      homepage redirect reads as "nothing happened" */
   const fail = (canvasId: string, reason: string) =>
     res.redirect(`/c/${encodeURIComponent(canvasId)}?ghError=${encodeURIComponent(reason)}`)
   const succeed = (canvasId: string, grants: githubApp.InstallationGrant[]) =>
     res.redirect(
-      `/c/${encodeURIComponent(canvasId)}?ghInstall=${encodeURIComponent(githubApp.issueInstallPass(canvasId, grants))}`,
+      `/c/${encodeURIComponent(canvasId)}?ghInstall=${encodeURIComponent(githubApp.issueInstallPass(canvasId, userId, grants))}`,
     )
 
   /* return leg of Connect's authorize step: the installations this GitHub
      user already has go straight to the repo picker; none, on to install */
   const find = githubApp.verifyFindState(rawState)
   if (find) {
+    if (!canConnect(find.canvasId, find.userId)) return res.redirect('/')
     if (!code) return fail(find.canvasId, 'GitHub authorization was cancelled — connect again when you’re ready')
     try {
       const grants = await githubApp.userAccess(code)
       if (grants?.length) return succeed(find.canvasId, grants)
-      if (grants) return res.redirect(githubApp.installUrl(githubApp.signInstallState(find.canvasId, find.userId)))
+      if (grants) return res.redirect(githubApp.installUrl(githubApp.signInstallState(find.canvasId, userId)))
     } catch {
       /* fall through to the error redirect */
     }
@@ -2224,6 +2233,7 @@ app.get('/api/github/app/setup', async (req, res) => {
      produced the code the configure screen didn't */
   const oauth = githubApp.verifyOauthState(rawState)
   if (oauth) {
+    if (!canConnect(oauth.canvasId, oauth.userId)) return res.redirect('/')
     try {
       const grants = await githubApp.userAccess(code, [oauth.installationId])
       if (grants?.length) return succeed(oauth.canvasId, grants)
@@ -2234,7 +2244,7 @@ app.get('/api/github/app/setup', async (req, res) => {
   }
 
   const state = githubApp.verifyInstallState(rawState)
-  if (!state) return res.redirect('/')
+  if (!state || !canConnect(state.canvasId, state.userId)) return res.redirect('/')
   const installationId = String(req.query.installation_id ?? '')
   if (!/^\d+$/.test(installationId))
     return fail(state.canvasId, 'GitHub sent no installation back — try connecting again')
@@ -2242,7 +2252,8 @@ app.get('/api/github/app/setup', async (req, res) => {
   /* app already installed on that account: GitHub showed the configure
      screen and returned WITHOUT an OAuth code — bounce through authorize
      (instant for an already-authorized user) purely to get one */
-  if (!code) return res.redirect(githubApp.oauthBounceUrl(githubApp.signOauthState(state.canvasId, installationId)))
+  if (!code)
+    return res.redirect(githubApp.oauthBounceUrl(githubApp.signOauthState(state.canvasId, installationId, userId)))
 
   try {
     const grants = await githubApp.userAccess(code, [installationId])
@@ -2256,7 +2267,7 @@ app.get('/api/github/app/setup', async (req, res) => {
 app.get('/api/canvases/:id/github/app/repos', async (req, res) => {
   const c = requireDurableCanvas(req, res, req.params.id)
   if (!c) return
-  const grants = githubApp.redeemInstallPass(String(req.query.pass ?? ''), c.id)
+  const grants = githubApp.redeemInstallPass(String(req.query.pass ?? ''), c.id, req.user!.id)
   if (!grants) return res.status(400).json({ error: 'the GitHub install handoff expired — connect again' })
   res.json(githubApp.listReposAcross(grants))
 })
