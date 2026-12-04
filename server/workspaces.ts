@@ -198,7 +198,8 @@ function summaryFor(ws: WorkspaceRecord, viewerId: string): WorkspaceSummary {
  *  is the caller's check. A workspace that is gone restricts nothing. */
 export function mayPublishLibrary(workspaceId: string, userId: string | undefined): boolean {
   const ws = records.get(workspaceId)
-  if (!ws || ws.libraryPublish === 'everyone') return true
+  if (!ws) return true
+  if (ws.libraryPublish === 'everyone') return !!userId && isWorkspaceMember(workspaceId, userId)
   return hasRole(workspaceId, userId, 'admin')
 }
 
