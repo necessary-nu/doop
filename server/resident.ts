@@ -90,7 +90,7 @@ import {
 } from './componentTools.ts'
 import { canvasRole } from './access.ts'
 import { roleAllows } from '../shared/canvasRole.ts'
-import { canvasesFor } from './workspaces.ts'
+import { canvasesFor, isWorkspaceMember } from './workspaces.ts'
 import {
   PreviewQueryError,
   previewCombinations,
@@ -837,9 +837,27 @@ async function runAgent(canvasId: string, agentName: string, stalled: Set<string
       /* the canvas's custom fonts: which families exist, and that naming one
          is enough (the server adds the @font-face) */
       const canvas = store.getCanvas(canvasId)
+      /* Only members of the canvas's owning scope (workspace members or the
+         personal canvas owner) receive team-written agent briefs and skills:
+         external edit-link visitors or collaborators running on their own local
+         CLI or custom LLM provider must not read private workspace/owner prompts. */
+      const scopeMember =
+        !!canvas &&
+        !!payer &&
+        (canvas.workspaceId ? isWorkspaceMember(canvas.workspaceId, payer) : canvas.ownerId === payer)
+      const promptRole: AgentRole =
+        !scopeMember && (role.custom || role.briefByTeam)
+          ? {
+              ...role,
+              brief: roleById(role.id, AGENT_ROLES)?.brief ?? roleById(DEFAULT_ROLE_ID, AGENT_ROLES)!.brief,
+              custom: false,
+              briefByTeam: false,
+            }
+          : role
       /* read when the run starts, so a skill edited while the work waited
          runs as edited; cached with its own breakpoint like the guidelines */
-      const skillsPrompt = canvas && requestedSkillsPrompt(canvas, { items, cards, comments }, role)
+      const skillsPrompt =
+        canvas && scopeMember ? requestedSkillsPrompt(canvas, { items, cards, comments }, promptRole) : undefined
       const skillsBlocks = skillsPrompt ? [{ text: skillsPrompt, cache: true }] : []
       const fontsText = [canvas ? libraryBrief(fontsForCanvas(canvas)) : '', webFontsBrief()]
         .filter(Boolean)
@@ -929,7 +947,7 @@ async function runAgent(canvasId: string, agentName: string, stalled: Set<string
           canvasId,
           prompt: kickoff,
           system: [
-            systemFor(role, roster),
+            systemFor(promptRole, roster),
             ...guidelinesBlock.map((b) => b.text),
             ...skillsBlocks.map((b) => b.text),
             ...fontsBlock.map((b) => b.text),
@@ -988,7 +1006,7 @@ async function runAgent(canvasId: string, agentName: string, stalled: Set<string
               runModel({
                 maxTokens: 16000,
                 system: [
-                  { text: systemFor(role, roster), cache: true },
+                  { text: systemFor(promptRole, roster), cache: true },
                   ...guidelinesBlock,
                   ...skillsBlocks,
                   ...fontsBlock,

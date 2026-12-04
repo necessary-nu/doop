@@ -1663,7 +1663,7 @@ app.get('/api/canvases/:id/skills', (req, res) => {
         ? { personal: true }
         : null
   res.json({
-    skills: skillsForCanvas(canvas).map(({ handle, description }) => ({ handle, description })),
+    skills: addIn ? skillsForCanvas(canvas).map(({ handle, description }) => ({ handle, description })) : [],
     addIn,
   } satisfies CanvasSkills)
 })
