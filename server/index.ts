@@ -1319,7 +1319,7 @@ mountCliSessionRoutes(app)
 app.use('/api', (req, res, next) => {
   if (req.get(COMPOSES_HEADER)) return next()
   const json = res.json.bind(res)
-  res.json = (body?: unknown) => json(withComposedFrames(body))
+  res.json = (body?: unknown) => json(withComposedFrames(body, req.user?.id))
   next()
 })
 
@@ -1327,23 +1327,32 @@ const FRAME_HOLDERS = ['frame', 'frames', 'canvas'] as const
 
 function isFrameWithHtml(value: object): value is Frame {
   const frame = value as Partial<Frame>
-  return typeof frame.id === 'string' && typeof frame.canvasId === 'string' && carriesHtml(value as Frame)
+  return (
+    !('frameId' in value) &&
+    typeof frame.id === 'string' &&
+    typeof frame.canvasId === 'string' &&
+    carriesHtml(value as Frame)
+  )
 }
 
 /** An answer with every frame in it composed: a frame, a list of frames, or an object
  *  holding them under `frame`, `frames` or `canvas`. The answer itself when it has none. */
-function withComposedFrames(body: unknown, depth = 0): unknown {
+function withComposedFrames(body: unknown, userId: string | undefined, depth = 0): unknown {
   if (Array.isArray(body)) {
-    const items: unknown[] = body.map((item) => withComposedFrames(item, depth + 1))
+    const items: unknown[] = body.map((item) => withComposedFrames(item, userId, depth + 1))
     return items.some((item, i) => item !== body[i]) ? items : body
   }
   if (!body || typeof body !== 'object' || depth > 3) return body
-  if (isFrameWithHtml(body)) return composedFrame(body, { partial: actions.isFrameStreaming(body.id) })
+  if (isFrameWithHtml(body)) {
+    const canvas = store.getCanvas(body.canvasId)
+    if (!canvas || !canvasRole(userId, canvas) || store.getFrame(body.id)?.canvasId !== body.canvasId) return body
+    return composedFrame(body, { partial: actions.isFrameStreaming(body.id) })
+  }
   let next: Record<string, unknown> | undefined
   for (const key of FRAME_HOLDERS) {
     const held = (body as Record<string, unknown>)[key]
     if (held === undefined) continue
-    const composed = withComposedFrames(held, depth + 1)
+    const composed = withComposedFrames(held, userId, depth + 1)
     if (composed !== held) next = { ...(next ?? (body as Record<string, unknown>)), [key]: composed }
   }
   return next ?? body
