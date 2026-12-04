@@ -56,12 +56,23 @@ export async function slackApi<T>(
 
 /** A slash command's response_url: valid for 30 minutes, up to five posts. */
 export async function postToResponseUrl(responseUrl: string, payload: Record<string, unknown>): Promise<void> {
+  let target: URL
+  try {
+    target = new URL(responseUrl)
+  } catch {
+    throw new SlackError('Slack could not complete this request.')
+  }
+  const host = target.hostname.toLowerCase()
+  if (target.protocol !== 'https:' || (host !== 'hooks.slack.com' && !host.endsWith('.slack.com'))) {
+    throw new SlackError('Slack could not complete this request.')
+  }
   let response: Response
   try {
-    response = await fetch(responseUrl, {
+    response = await fetch(target.href, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json; charset=utf-8' },
       body: JSON.stringify(payload),
+      redirect: 'error',
       signal: AbortSignal.timeout(20_000),
     })
   } catch {

@@ -334,11 +334,12 @@ export function normalizeSteps(raw: unknown): Step[] | string {
         description: field('description'),
       })
     } else if (s.type === 'pull') {
+      const rawAccountId = typeof s.accountId === 'string' ? s.accountId.trim().slice(0, 40) : ''
       out.push({
         id: stepId(s.id, i),
         type: 'pull',
         provider: 'meta',
-        accountId: typeof s.accountId === 'string' ? s.accountId.trim().slice(0, 40) : '',
+        accountId: /^act_\d+$/.test(rawAccountId) ? rawAccountId : '',
         filter: s.filter === 'all' ? 'all' : 'active',
         canvasId,
       })
