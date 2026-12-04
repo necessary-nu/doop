@@ -294,6 +294,12 @@ export function onCanvasSharingClosed(listener: (canvasId: string) => void) {
   sharingClosed = listener
 }
 
+let accessChanged: (canvasIds: readonly string[]) => void = () => {}
+
+export function onWorkspaceAccessChanged(listener: (canvasIds: readonly string[]) => void) {
+  accessChanged = listener
+}
+
 /** Allow or stop sharing the workspace's canvases beyond the team. Stopping
  *  makes every canvas in it private at once: its share link goes back to no
  *  access and it leaves the Community gallery, so allowing sharing again
@@ -332,6 +338,7 @@ async function deleteWorkspace(id: string): Promise<void> {
   const former = [...(members.get(id)?.keys() ?? [])]
   members.delete(id)
   notifyUsers(former, { type: 'canvases' })
+  accessChanged(detached)
   await db.transaction(async (tx) => {
     await tx.delete(t.workspaceMembers).where(eq(t.workspaceMembers.workspaceId, id))
     await tx.delete(t.workspaceInvites).where(eq(t.workspaceInvites.workspaceId, id))
@@ -465,6 +472,12 @@ export function addMember(workspaceId: string, userId: string, role: WorkspaceRo
   swallow(db.insert(t.workspaceMembers).values({ workspaceId, userId, role, addedBy, addedAt }).onConflictDoNothing())
   reconcileSeats(ws)
   notifyUsers([userId], { type: 'canvases' })
+  accessChanged(
+    store
+      .allCanvases()
+      .filter((c) => c.workspaceId === workspaceId)
+      .map((c) => c.id),
+  )
   return true
 }
 

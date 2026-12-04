@@ -451,6 +451,9 @@ function sharingClosed(canvasId: string) {
   refreshRoomRoles(canvasId)
 }
 workspaces.onCanvasSharingClosed(sharingClosed)
+workspaces.onWorkspaceAccessChanged((canvasIds) => {
+  for (const canvasId of canvasIds) refreshRoomRoles(canvasId)
+})
 
 function disconnectUserSockets(userId: string) {
   for (const conn of [...conns.values()]) {
@@ -473,6 +476,10 @@ function broadcast(canvasId: string, msg: ServerMessage, excludeClientId?: strin
   const composed = (frame: WireFrame) => (legacy ??= legacyFrameOf(canvasId, frame))
   for (const c of room(canvasId)) {
     if (excludeClientId && c.presence.clientId === excludeClientId) continue
+    if (!connRole(c)) {
+      c.ws.close(4403, 'no access')
+      continue
+    }
     const shown = c.userId ? msg : forGuest(msg)
     if (shown) send(c.ws, forPages(c, shown, composed))
   }
@@ -2057,6 +2064,7 @@ app.delete('/api/canvases/:id/members/:userId', (req, res) => {
   if (c.ownerId !== req.user!.id && req.params.userId !== req.user!.id)
     return res.status(403).json({ error: 'only the owner can remove collaborators' })
   if (!store.removeMember(c.id, req.params.userId)) return res.status(404).json({ error: 'not a collaborator' })
+  refreshRoomRoles(c.id)
   userEvents.notifyUsers([req.params.userId], { type: 'canvases' })
   res.json({ ok: true })
 })
@@ -4239,9 +4247,14 @@ wss.on('connection', (ws, upgradeReq) => {
     }
 
     if (!conn) return
+    if (conn.userId && (await isBanned(conn.userId))) {
+      ws.close(4403, 'account suspended')
+      return
+    }
     /* every visitor reads the pages it opens, view-as and guests included */
     if (msg.type === 'page:load') {
       if (connRole(conn)) void sendPage(conn, msg.pageId)
+      else ws.close(4403, 'no access')
       return
     }
     if (msg.type === 'pages:shown') {
