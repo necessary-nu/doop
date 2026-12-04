@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import * as vscode from 'vscode'
 import {
   EDITOR_CONNECT_PATH,
@@ -75,6 +75,8 @@ export class Auth implements vscode.UriHandler {
 
   async signIn(): Promise<boolean> {
     const state = randomBytes(16).toString('hex')
+    const verifier = randomBytes(32).toString('base64url')
+    const challenge = createHash('sha256').update(verifier).digest('base64url')
     /* the editor's own deep link. Not asExternalUri: on the desktop it only adds a
        `windowId`, folded into the path where no URL parser finds it again; the
        editor hands an /auth link to its focused window anyway. */
@@ -82,6 +84,7 @@ export class Auth implements vscode.UriHandler {
     const url = new URL(EDITOR_CONNECT_PATH, serverUrl())
     url.searchParams.set('redirect', callback)
     url.searchParams.set('state', state)
+    url.searchParams.set('challenge', challenge)
 
     this.pending?.reject(new DoopError(REPLACED))
     const code = new Promise<string>((resolve, reject) => {
@@ -104,7 +107,7 @@ export class Auth implements vscode.UriHandler {
             setTimeout(() => reject(new DoopError('Sign-in timed out.')), SIGN_IN_TIMEOUT_MS)
           })
           const received = await Promise.race([code, cancelled])
-          return postJson<{ key: string; user: DoopUser }>(EDITOR_EXCHANGE_PATH, { code: received })
+          return postJson<{ key: string; user: DoopUser }>(EDITOR_EXCHANGE_PATH, { code: received, verifier })
         },
       )
       await this.store(answer.key, answer.user)

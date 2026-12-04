@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import type { Express, Request, Response } from 'express'
 import { serializeSignedCookie } from 'better-call'
 import { and, eq, gt } from 'drizzle-orm'
@@ -56,6 +56,17 @@ interface Code {
   expires: number
   /** the key's name: the editor it is for */
   name: string
+  /** S256 PKCE challenge the extension must prove on exchange */
+  challenge: string
+}
+
+const CHALLENGE_PATTERN = /^[A-Za-z0-9_-]{43}$/
+
+function proves(verifier: unknown, challenge: string): boolean {
+  if (typeof verifier !== 'string' || verifier.length < 43 || verifier.length > 128) return false
+  const hashed = Buffer.from(createHash('sha256').update(verifier).digest('base64url'))
+  const expected = Buffer.from(challenge)
+  return hashed.length === expected.length && timingSafeEqual(hashed, expected)
 }
 
 interface Ticket {
@@ -170,8 +181,10 @@ async function embedSessionCookie(userId: string, keyId: string): Promise<string
 /** Routes the session gate must not cover: mounted before it. */
 export function mountEditorPublicRoutes(app: Express): void {
   app.post(EDITOR_EXCHANGE_PATH, async (req: Request, res: Response) => {
+    /* taken before it is checked: a wrong verifier uses the code up */
     const entry = takePending(codes, req.body?.code)
-    if (!entry) return res.status(400).json({ error: 'this sign-in expired — start again from the editor' })
+    if (!entry || !proves(req.body?.verifier, entry.challenge))
+      return res.status(400).json({ error: 'this sign-in expired — start again from the editor' })
     await answerWithKey(res, entry.userId, entry.name)
   })
 
@@ -210,13 +223,15 @@ export function mountEditorSessionRoutes(app: Express): void {
     const request: EditorConnectRequest = {
       redirect: String(req.body?.redirect ?? ''),
       state: String(req.body?.state ?? ''),
+      challenge: String(req.body?.challenge ?? ''),
     }
     const target = editorRedirect(request.redirect)
-    if (!target || !/^[0-9a-f]{32}$/.test(request.state))
+    if (!target || !/^[0-9a-f]{32}$/.test(request.state) || !CHALLENGE_PATTERN.test(request.challenge))
       return res.status(400).json({ error: 'this link is not from a Doop editor extension' })
     const code = rememberPending(codes, {
       userId: req.user!.id,
       name: `${target.editor} extension`,
+      challenge: request.challenge,
       expires: Date.now() + CODE_TTL_MS,
     })
     res.json({ url: editorCallbackURL(request, code), editor: target.editor })
