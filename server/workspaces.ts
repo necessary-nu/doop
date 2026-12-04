@@ -473,12 +473,6 @@ export function addMember(workspaceId: string, userId: string, role: WorkspaceRo
   swallow(db.insert(t.workspaceMembers).values({ workspaceId, userId, role, addedBy, addedAt }).onConflictDoNothing())
   reconcileSeats(ws)
   notifyUsers([userId], { type: 'canvases' })
-  accessChanged(
-    store
-      .allCanvases()
-      .filter((c) => c.workspaceId === workspaceId)
-      .map((c) => c.id),
-  )
   return true
 }
 
@@ -512,7 +506,7 @@ function setRole(workspaceId: string, userId: string, role: WorkspaceRole): bool
 /** Unlike an add or a role change, a revocation is durable before it
  *  answers: one that only reached memory would quietly come back at the
  *  next restart, with the member's access to every workspace canvas. */
-export async function removeMember(workspaceId: string, userId: string): Promise<boolean> {
+async function removeMember(workspaceId: string, userId: string): Promise<boolean> {
   const ws = records.get(workspaceId)
   const map = members.get(workspaceId)
   if (!ws || !map?.has(userId)) return false
@@ -522,7 +516,61 @@ export async function removeMember(workspaceId: string, userId: string): Promise
   map.delete(userId)
   reconcileSeats(ws)
   notifyUsers([userId], { type: 'canvases' })
+  accessChanged(
+    store
+      .allCanvases()
+      .filter((c) => c.workspaceId === workspaceId)
+      .map((c) => c.id),
+  )
   return true
+}
+
+/** Cleanly remove a departing user during self-service account deletion: if they
+ *  own the workspace, transfer ownership to the most senior remaining member
+ *  (preferring an admin) or tear the workspace down when nobody else remains so
+ *  owner-only billing and deletion are never stranded. */
+export async function handleMemberAccountDeleted(workspaceId: string, userId: string): Promise<void> {
+  const ws = records.get(workspaceId)
+  const map = members.get(workspaceId)
+  if (!ws || !map?.has(userId)) return
+  if (ws.ownerId !== userId) {
+    await removeMember(workspaceId, userId)
+    return
+  }
+  const successors = [...map.entries()]
+    .filter(([id]) => id !== userId)
+    .sort(([, a], [, b]) => RANK[b.role] - RANK[a.role] || a.addedAt - b.addedAt)
+  const next = successors[0]
+  if (!next) {
+    await deleteWorkspace(workspaceId)
+    return
+  }
+  const [nextOwnerId, nextMembership] = next
+  await db.transaction(async (tx) => {
+    await tx
+      .update(t.workspaces)
+      .set({ ownerId: nextOwnerId, updatedAt: Date.now() })
+      .where(eq(t.workspaces.id, workspaceId))
+    await tx
+      .update(t.workspaceMembers)
+      .set({ role: 'owner' })
+      .where(and(eq(t.workspaceMembers.workspaceId, workspaceId), eq(t.workspaceMembers.userId, nextOwnerId)))
+    await tx
+      .delete(t.workspaceMembers)
+      .where(and(eq(t.workspaceMembers.workspaceId, workspaceId), eq(t.workspaceMembers.userId, userId)))
+  })
+  ws.ownerId = nextOwnerId
+  ws.updatedAt = Date.now()
+  nextMembership.role = 'owner'
+  map.delete(userId)
+  reconcileSeats(ws)
+  notifyUsers([userId, nextOwnerId], { type: 'canvases' })
+  accessChanged(
+    store
+      .allCanvases()
+      .filter((c) => c.workspaceId === workspaceId)
+      .map((c) => c.id),
+  )
 }
 
 /* ---- invites for people without an account ---- */
