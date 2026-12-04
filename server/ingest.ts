@@ -440,6 +440,7 @@ export interface SyncFlowEdge {
  *  pages resolved to the frames that carry their marker. Links to pages no
  *  one has visited yet have no frame to point at and are dropped. */
 export async function getSyncFlow(canvas: {
+  id: string
   frames: Frame[]
 }): Promise<{ links: SyncFlowLink[]; edges: SyncFlowEdge[] }> {
   const frameByMarker = new Map<string, string>()
@@ -447,7 +448,14 @@ export async function getSyncFlow(canvas: {
     const marker = syncFrameMarker(f.html)
     if (marker) frameByMarker.set(marker, f.id)
   }
-  const keyIds = [...new Set([...frameByMarker.keys()].map((m) => m.slice(0, m.indexOf('/'))))].filter(Boolean)
+  const candidateKeyIds = [...new Set([...frameByMarker.keys()].map((m) => m.slice(0, m.indexOf('/'))))].filter(Boolean)
+  if (!candidateKeyIds.length) return { links: [], edges: [] }
+
+  const ownedKeys = await db
+    .select({ id: syncKeys.id })
+    .from(syncKeys)
+    .where(and(eq(syncKeys.canvasId, canvas.id), inArray(syncKeys.id, candidateKeyIds)))
+  const keyIds = ownedKeys.map((row) => row.id)
   if (!keyIds.length) return { links: [], edges: [] }
 
   const [linkRows, edgeRows] = await Promise.all([
