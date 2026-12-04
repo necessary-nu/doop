@@ -105,6 +105,7 @@ for (const [id, oauth] of oauthConnections) {
   })
 
   integrationsRouter.get(`/${id}/callback`, async (req, res) => {
+    if (req.impersonatedBy) return res.status(403).json({ error: 'viewing as another user — read only' })
     res.redirect(await finishOrExplain(id, oauth, req.user!.id, callbackQuery(req.query)))
   })
 

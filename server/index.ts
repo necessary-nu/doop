@@ -1067,7 +1067,7 @@ app.put<{ token: string; name?: string }>(['/u/:token', '/u/:token/:name'], asyn
        says "read only".
    An allowlist, not a blocklist: whatever endpoints a future better-auth
    plugin adds are refused by default rather than discovered later. */
-const MCP_OAUTH_PATHS = /^\/api\/auth\/(mcp\/|oauth2\/(authorize|consent|continue|token))/
+const MCP_OAUTH_PATHS = /^\/api\/auth\/(mcp\/|oauth2\/(authorize|consent|continue|token)|one-time-token\/)/
 const VIEW_AS_ALLOWED = /^\/api\/auth\/(sign-out|admin\/stop-impersonating)$/
 /* What better-auth's OAuth provider and its jwt plugin serve that Doop has no use for: client,
    consent and resource management over HTTP (clients register through /oauth2/register and
@@ -2167,6 +2167,7 @@ app.post('/api/canvases/:id/github/app/start', (req, res) => {
    picker opens in a new tab, straight to the install screen with a state
    for this canvas, so a fresh install on another account returns here too. */
 app.get('/api/canvases/:id/github/app/install', (req, res) => {
+  if (req.impersonatedBy) return res.status(403).json({ error: 'viewing as another user — read only' })
   const c = requireDurableCanvas(req, res, req.params.id)
   if (!c) return
   if (!githubApp.appEnabled()) return res.status(400).json({ error: 'the GitHub App is not configured' })
@@ -2183,6 +2184,7 @@ app.get('/api/canvases/:id/github/app/install', (req, res) => {
    stands for. Then swaps state for the pass and returns to the canvas,
    where the import modal shows the repo picker. */
 app.get('/api/github/app/setup', async (req, res) => {
+  if (req.impersonatedBy) return res.status(403).json({ error: 'viewing as another user — read only' })
   const rawState = String(req.query.state ?? '')
   const code = String(req.query.code ?? '')
   /* failures land back on the canvas with a visible reason — a silent
