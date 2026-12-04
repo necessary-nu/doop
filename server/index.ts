@@ -3943,9 +3943,13 @@ app.all('/mcp', handleMcpRequest)
    handlers into Express). The provider names its end-session endpoint, which Doop keeps
    closed (UNUSED_AUTH_PATHS): a document must not send a client to an address that answers
    404, so it is left out. */
+function requestOrigin(req: express.Request): string {
+  return env.isProduction ? env.BETTER_AUTH_URL : `${req.protocol}://${req.get('host')}`
+}
+
 function discoveryDocument(handler: (req: globalThis.Request) => Promise<globalThis.Response>) {
   return async (req: express.Request, res: express.Response) => {
-    const out = await handler(new globalThis.Request(`${req.protocol}://${req.get('host')}${req.originalUrl}`))
+    const out = await handler(new globalThis.Request(`${requestOrigin(req)}${req.originalUrl}`))
     const { end_session_endpoint: _closed, ...document } = (await out.json()) as Record<string, unknown>
     res.status(out.status)
     out.headers.forEach((v, k) => k.toLowerCase() !== 'content-length' && res.setHeader(k, v))
@@ -3971,7 +3975,7 @@ app.get('/.well-known/openid-configuration', (req, res) =>
    serve the same document, the shape Linear ships. */
 function protectedResourceMetadata(req: express.Request, res: express.Response) {
   res.json({
-    resource: `${req.protocol}://${req.get('host')}/mcp`,
+    resource: `${requestOrigin(req)}/mcp`,
     authorization_servers: [env.BETTER_AUTH_URL],
     jwks_uri: `${env.BETTER_AUTH_URL}/api/auth/jwks`,
     scopes_supported: MCP_SCOPES,
