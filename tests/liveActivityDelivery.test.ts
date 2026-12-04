@@ -12,6 +12,7 @@ const rig = vi.hoisted(() => ({
   getCanvas: vi.fn(),
   getTasks: vi.fn(),
   allowed: vi.fn(),
+  banned: vi.fn(async () => false),
   allCanvases: vi.fn((): { id: string; name: string }[] => []),
 }))
 vi.mock('../server/db/index.ts', () => ({
@@ -22,6 +23,7 @@ vi.mock('../server/db/index.ts', () => ({
 vi.mock('../server/store.ts', () => ({ store: { getCanvas: rig.getCanvas, allCanvases: rig.allCanvases } }))
 vi.mock('../server/actions.ts', () => ({ getTasks: rig.getTasks }))
 vi.mock('../server/access.ts', () => ({ hasDurableCanvasAccess: rig.allowed }))
+vi.mock('../server/auth.ts', () => ({ isBanned: rig.banned }))
 vi.mock('../server/apns.ts', () => ({ apnsConfigured: () => true, sendLiveActivityPush: vi.fn() }))
 import { deliverLiveActivities, liveActivitiesRouter, resetLiveActivityStarts } from '../server/liveActivities.ts'
 
@@ -41,6 +43,7 @@ beforeEach(async () => {
   rig.getCanvas.mockReturnValue({ id: 'c', name: 'Confidential design' })
   rig.getTasks.mockReturnValue([{ id: 't', agentName: 'Doop', status: 'Sketching', startedAt: 1000 }])
   rig.allowed.mockReturnValue(true)
+  rig.banned.mockResolvedValue(false)
   await rig.db.insert(schema.liveActivities).values({
     id: 'a',
     userId: 'u',
@@ -147,6 +150,7 @@ it('does not start activities for canvases the user cannot access, and drops dea
   await deliverLiveActivities(send)
   expect(send).not.toHaveBeenCalled()
   rig.allowed.mockReturnValue(true)
+  rig.banned.mockResolvedValue(false)
   await deliverLiveActivities(async () => 410)
   expect(await rig.db.select().from(schema.liveActivityStarters)).toHaveLength(0)
 })

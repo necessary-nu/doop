@@ -8,6 +8,7 @@ import { db } from './db/index.ts'
 import { webhooks as table } from './db/schema.ts'
 import { store } from './store.ts'
 import { hasDurableCanvasAccess } from './access.ts'
+import { isBanned } from './auth.ts'
 import { canvasLink, commentLink, frameLink, settingsLink } from './links.ts'
 import * as authSchema from './db/auth-schema.ts'
 import { mailerConfigured, sendMail } from './mailer.ts'
@@ -435,14 +436,20 @@ export function sign(secret: string, timestamp: number, body: string): string {
 
 /** null = not sent and nothing to record: `stillWanted` said no after the
  *  lookup, which is where the owner may have lost the canvas meanwhile. */
+/** Remove every webhook belonging to a user (e.g. on self-service account deletion). */
+export async function dropUserWebhooks(userId: string): Promise<void> {
+  await db.delete(table).where(eq(table.userId, userId))
+  for (const [id, hook] of hooks) if (hook.userId === userId) hooks.delete(id)
+}
+
 async function post(
   hook: WebhookRecord,
   payload: Record<string, unknown>,
-  stillWanted: () => boolean = () => true,
+  stillWanted: () => Promise<boolean> = async () => true,
 ): Promise<WebhookDeliveryResult | null> {
   const problem = await targetProblem(hook.url)
   if (problem) return { ok: false, status: null, error: problem }
-  if (!stillWanted()) return null
+  if (!(await stillWanted())) return null
   const body = JSON.stringify(payload)
   const timestamp = Date.now()
   try {
@@ -509,10 +516,11 @@ function record(hook: WebhookRecord, ticket: number, result: WebhookDeliveryResu
  *  deleted or paused meanwhile, and its owner can still open the canvas.
  *  Asked right before every POST, first attempt included, and before every
  *  retry — access can go away during a DNS lookup or a back-off. */
-function stillDeliverable(hook: WebhookRecord, canvasId: string): boolean {
+async function stillDeliverable(hook: WebhookRecord, canvasId: string): Promise<boolean> {
   if (hooks.get(hook.id) !== hook || !hook.enabled) return false
   const canvas = store.getCanvas(canvasId)
-  return !!canvas && hasDurableCanvasAccess(hook.userId, canvas)
+  if (!canvas || !hasDurableCanvasAccess(hook.userId, canvas)) return false
+  return !(await isBanned(hook.userId))
 }
 
 async function send(
@@ -528,7 +536,9 @@ async function send(
   if (result.ok || attempt >= RETRY_DELAYS_MS.length) return
   const delay = RETRY_DELAYS_MS[attempt] ?? 0
   const timer = setTimeout(() => {
-    if (stillDeliverable(hook, canvasId)) void send(hook, canvasId, payload, attempt + 1)
+    void stillDeliverable(hook, canvasId).then((ok) => {
+      if (ok) void send(hook, canvasId, payload, attempt + 1)
+    })
   }, delay)
   timer.unref?.()
 }
