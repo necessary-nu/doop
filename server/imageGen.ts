@@ -693,6 +693,12 @@ async function finish(png: Buffer, billedTo: string): Promise<GeneratedImage> {
 
 const MAX_PROMPT_CHARS = 4000
 
+/** Whether drawing an image for this payer would bill a server-owned API key. */
+export async function imageUsesServerKey(payerId: string | undefined): Promise<boolean> {
+  const generator = await generatorFor(payerId)
+  return generator.ok && generator.label === 'server'
+}
+
 /** Generate one image for a payer. Throws with a message the agent can act on. */
 export async function generateImage(payerId: string | undefined, req: ImageRequest): Promise<GeneratedImage> {
   const prompt = req.prompt.trim()

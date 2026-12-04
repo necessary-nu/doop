@@ -1626,6 +1626,14 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
     async ({ prompt, aspect, quality, canvas_id, agent_name }) => {
       if (!canvasFor(canvas_id, 'edit')) return noCanvas(canvas_id)
       if (!generations.take(ownerId ?? agent_name)) return err('image generation rate limit — wait a minute')
+      let gate: Awaited<ReturnType<typeof allowance.consumeResidentTask>> | undefined
+      if (ownerId && (await imageGen.imageUsesServerKey(ownerId))) {
+        gate = await allowance.consumeResidentTask(ownerId)
+        if (!gate.ok)
+          return err(
+            'free image generation allowance reached — connect your own OpenAI or Gemini API key in Settings to generate more images',
+          )
+      }
       try {
         const image = await imageGen.generateImage(ownerId, { prompt, aspect, quality })
         const asset = await assets.createAsset(image.buf, { canvasId: canvas_id, ownerId, uploadedBy: agent_name })
@@ -1664,6 +1672,11 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
         }
         return withFeedback(result, canvas_id, actorFrom(agent_name))
       } catch (e) {
+        if (gate && ownerId) {
+          await allowance.refundResidentTask(gate, ownerId).catch((refundErr) => {
+            console.error(`[mcp] could not refund image generation allowance for ${ownerId}:`, refundErr)
+          })
+        }
         return err(e instanceof Error ? e.message : 'image generation failed')
       }
     },
