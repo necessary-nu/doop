@@ -2015,11 +2015,12 @@ app.get('/api/canvases/:id/members', async (req, res) => {
         .where(inArray(authSchema.user.id, ids))
     : []
   const byId = new Map(rows.map((r) => [r.id, r]))
+  const durable = hasDurableCanvasAccess(req.user!.id, c)
   res.json(
     ids.map((id) => ({
       userId: id,
       name: byId.get(id)?.name ?? 'Unknown',
-      email: byId.get(id)?.email ?? '',
+      email: durable ? (byId.get(id)?.email ?? '') : '',
       image: avatarUrl(byId.get(id)?.image),
       owner: id === c.ownerId,
     })),
