@@ -15,6 +15,7 @@ import { mailerConfigured, sendMail } from './mailer.ts'
 import { acceptInvites, joinDefaultWorkspace } from './workspaces.ts'
 import { getInstanceSettings } from './instanceSettings.ts'
 import { purgeUserData } from './accountDeletion.ts'
+import { revokeAllAgentKeys } from './agentKeys.ts'
 import { mcpOAuthPlugins, ssoRedirectUri } from './mcpOAuth.ts'
 import { createHash } from 'node:crypto'
 import { createRemoteJWKSet, jwtVerify } from 'jose'
@@ -640,6 +641,8 @@ function buildAuth() {
         enabled: true,
         beforeDelete: async (user) => {
           await purgeUserData(user.id)
+          banStates.delete(user.id)
+          for (const listener of userBanListeners) listener(user.id)
         },
       },
     },
@@ -671,6 +674,17 @@ function buildAuth() {
                waits for a proven address the same way; a provider sign-up
                (SSO, Google) arrives verified and joins at once */
             if (!mailerConfigured || user.emailVerified) joinDefaultWorkspace(user.id, defaultWorkspaceId())
+          },
+        },
+        update: {
+          after: async (user) => {
+            banStates.delete(user.id)
+            if ((user as { banned?: boolean | null }).banned) {
+              await revokeAllAgentKeys(user.id)
+              await db.delete(authSchema.oauthAccessToken).where(eq(authSchema.oauthAccessToken.userId, user.id))
+              await db.delete(authSchema.oauthRefreshToken).where(eq(authSchema.oauthRefreshToken.userId, user.id))
+              for (const listener of userBanListeners) listener(user.id)
+            }
           },
         },
       },
@@ -772,6 +786,11 @@ export async function getUserName(userId: string): Promise<string | undefined> {
    better-auth, but MCP OAuth tokens stay valid until expiry — this check is
    what actually locks a banned user's agent out, so it runs per MCP call */
 const banStates = new Map<string, { banned: boolean; at: number }>()
+const userBanListeners = new Set<(userId: string) => void>()
+
+export function onUserBanned(listener: (userId: string) => void): void {
+  userBanListeners.add(listener)
+}
 
 export async function isBanned(userId: string): Promise<boolean> {
   const cached = banStates.get(userId)

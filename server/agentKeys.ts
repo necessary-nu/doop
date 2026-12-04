@@ -110,6 +110,11 @@ export async function deleteAgentKey(userId: string, id: string): Promise<boolea
   return gone.length > 0
 }
 
+/** Revoke every agent key belonging to a user (e.g. on account ban). */
+export async function revokeAllAgentKeys(userId: string): Promise<void> {
+  await db.delete(agentKeys).where(eq(agentKeys.userId, userId))
+}
+
 /* lastUsedAt is display metadata ("still in use?"), not an audit log — one
    design task is dozens of MCP calls, so touch the row at most once a
    minute per key rather than on every call */

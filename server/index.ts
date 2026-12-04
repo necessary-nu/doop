@@ -86,7 +86,7 @@ import {
   roomMessageNeeds,
 } from './access.ts'
 import { isLinkAccess, roleAllows, type CanvasRole } from '../shared/canvasRole.ts'
-import { auth, initAuth, syncAdmins, getUserName, loginProvidersConfig } from './auth.ts'
+import { auth, initAuth, isBanned, onUserBanned, syncAdmins, getUserName, loginProvidersConfig } from './auth.ts'
 import { getInstanceSettings, hydrateInstanceSettings, loginPolicy } from './instanceSettings.ts'
 import { adminRouter } from './admin.ts'
 import { communityRouter, parseListing, publishableFrames } from './community.ts'
@@ -451,6 +451,17 @@ function sharingClosed(canvasId: string) {
   refreshRoomRoles(canvasId)
 }
 workspaces.onCanvasSharingClosed(sharingClosed)
+
+function disconnectUserSockets(userId: string) {
+  for (const conn of [...conns.values()]) {
+    if (conn.userId === userId) conn.ws.close(4403, 'account suspended')
+  }
+}
+
+onUserBanned((userId) => {
+  userEvents.disconnectUser(userId)
+  disconnectUserSockets(userId)
+})
 
 function send(ws: WebSocket, msg: ServerMessage) {
   if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg))
@@ -974,6 +985,19 @@ app.put<{ token: string; name?: string }>(['/u/:token', '/u/:token/:name'], asyn
     return res
       .status(410)
       .json({ error: 'invalid, expired or already-used upload ticket — request a new one via the upload_asset tool' })
+  if (ticket.ownerId && (await isBanned(ticket.ownerId))) {
+    endTicketUpload(token, false)
+    res.status(403).json({ error: 'account suspended' })
+    req.destroy()
+    return
+  }
+  const ticketCanvas = store.getCanvas(ticket.canvasId)
+  if (ticket.kind !== 'font' && (!ticketCanvas || (ticket.ownerId && !canEditCanvas(ticket.ownerId, ticketCanvas)))) {
+    endTicketUpload(token, false)
+    res.status(403).json({ error: 'no edit access to this canvas' })
+    req.destroy()
+    return
+  }
   let success = false
   try {
     /* on any early rejection, destroy the request stream — otherwise curl
