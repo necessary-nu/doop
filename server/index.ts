@@ -1072,9 +1072,13 @@ app.all('/api/auth/{*splat}', async (req, res, next) => {
       .json({ code: 'SIGNUP_DISABLED', message: 'Sign-up with email and password is off on this instance.' })
   }
   const restricted = MCP_OAUTH_PATHS.test(req.path) || (req.method !== 'GET' && !VIEW_AS_ALLOWED.test(req.path))
-  if (restricted) {
+  const isGetSession = req.method === 'GET' && req.path === '/api/auth/get-session'
+  if ((restricted || !isGetSession) && req.headers.cookie) {
     const session = await auth.api.getSession({ headers: fromNodeHeaders(req.headers) }).catch(() => null)
-    if (session && (session.session as { impersonatedBy?: string | null }).impersonatedBy) {
+    if (session && agentKeys.isEmbedSession(session.session.userAgent) && !isGetSession) {
+      return res.status(403).json({ error: 'editor canvas session cannot access auth endpoints' })
+    }
+    if (restricted && session && (session.session as { impersonatedBy?: string | null }).impersonatedBy) {
       return res.status(403).json({ error: 'viewing as another user — read only' })
     }
   }
@@ -1212,8 +1216,30 @@ declare global {
       user?: SessionUser
       /** admin's user id when this session is a "view as" — see /api/admin */
       impersonatedBy?: string
+      /** true when this session was minted for an embedded editor canvas view (server/editorConnect.ts) */
+      embedSession?: boolean
     }
   }
+}
+
+/* What an embedded editor canvas view (server/editorConnect.ts) is allowed to call under /api.
+   An embed session is minted from an agent key (`dpk_…`), so it must never grant account-level
+   or instance-admin capabilities beyond canvas reading/editing: no /api/admin, /api/agent-keys,
+   /api/mcp-*, /api/webhooks, /api/workspaces writes, /api/billing, /api/model-account writes,
+   /api/custom-providers, /api/integrations, /api/automations, /api/local-agent, /api/cli,
+   /api/editor, canvas deletion, sharing, collaborator, workspace, sync-key, github or library
+   publish/unpublish endpoints. */
+const EMBED_GET_PATHS =
+  /^\/(me|me\/events|agent-allowance|agent-runners|image-model|model-account|home\/activity|canvases|workspaces|workspaces\/[^/]+\/libraries|fonts|agents|skills|community(\/.*)?|github\/app|image-descriptions|notifications|canvases\/[^/]+|canvases\/[^/]+\/library)$/
+const EMBED_CANVAS_SUBPATHS =
+  /^\/canvases\/[^/]+\/(agents|fonts|skills|people|sync-flow|guidelines(\/.*)?|tokens(\/.*)?|styleguide\.md|references(\/.*)?|proposals\/[^/]+|pages(\/.*)?|guides(\/.*)?|frames(\/.*)?|stack|components(\/.*)?|component-libraries|library\/sync|comments(\/.*)?|cards(\/.*)?|import(\/.*)?|storybook(\/.*)?|export\.pdf|assets(\/.*)?|upload-ticket|actor|thumbnail|image-descriptions)$/
+const EMBED_ENTITY_PATHS = /^\/(frames|comments|tasks|feedback|assets)(\/.*)?$/
+
+function isEmbedAllowedApi(method: string, routePath: string): boolean {
+  if (method === 'GET' && EMBED_GET_PATHS.test(routePath)) return true
+  if (EMBED_CANVAS_SUBPATHS.test(routePath)) return true
+  if (EMBED_ENTITY_PATHS.test(routePath)) return true
+  return false
 }
 /* an OAuth redirect begun in the desktop app lands in the system browser,
    whose session (if any) is not the app's: relay it back to the app before
@@ -1226,6 +1252,7 @@ app.use('/api', async (req, res, next) => {
     if (!session) return res.status(401).json({ error: 'unauthorized' })
     req.user = session.user
     req.impersonatedBy = (session.session as { impersonatedBy?: string | null }).impersonatedBy ?? undefined
+    req.embedSession = agentKeys.isEmbedSession(session.session.userAgent)
     /* Viewing as someone else is read-only, full stop. Every doop mutation is
        a non-GET REST call — the websocket after `join` carries only cursor,
        editing and frame:drag — so this single rule covers the whole surface.
@@ -1233,6 +1260,9 @@ app.use('/api', async (req, res, next) => {
        out and stop-impersonating are unaffected. */
     if (req.impersonatedBy && req.method !== 'GET') {
       return res.status(403).json({ error: 'viewing as another user — read only' })
+    }
+    if (req.embedSession && !isEmbedAllowedApi(req.method, req.path)) {
+      return res.status(403).json({ error: 'editor canvas session is limited to canvas actions' })
     }
     next()
   } catch (err) {

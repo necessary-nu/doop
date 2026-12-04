@@ -109,6 +109,31 @@ describe('editor connect', () => {
     expect(me.status).toBe(200)
     expect(((await me.json()) as { email: string }).email).toBe('editor-owner@test.dev')
 
+    /* an embed session is confined to canvas actions — never account, key, webhook or admin endpoints */
+    const embedCookie = cookie.split(';')[0]!
+    expect((await fetch(`${server.base}/api/agent-keys`, { headers: { Cookie: embedCookie } })).status).toBe(403)
+    expect(
+      (
+        await fetch(`${server.base}/api/agent-keys`, {
+          method: 'POST',
+          headers: { Cookie: embedCookie, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'escalated' }),
+        })
+      ).status,
+    ).toBe(403)
+    expect((await fetch(`${server.base}/api/webhooks`, { headers: { Cookie: embedCookie } })).status).toBe(403)
+    expect((await fetch(`${server.base}/api/admin/canvases`, { headers: { Cookie: embedCookie } })).status).toBe(403)
+    expect(
+      (
+        await fetch(`${server.base}/api/auth/update-user`, {
+          method: 'POST',
+          headers: { Cookie: embedCookie, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'hijacked' }),
+        })
+      ).status,
+    ).toBe(403)
+    expect((await fetch(`${server.base}/api/auth/get-session`, { headers: { Cookie: embedCookie } })).status).toBe(200)
+
     const again = await embed(ticket, '//evil.test')
     expect(again.headers.get('location')).toBe('/')
     expect(sessionCookie(again)).toBeUndefined()

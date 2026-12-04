@@ -25,7 +25,7 @@ export const adminRouter = express.Router()
 
 /* 404 rather than 403: a non-admin should not learn the surface exists. */
 adminRouter.use((req, res, next) => {
-  if (!isAdmin(req.user)) return res.status(404).end()
+  if (!isAdmin(req.user) || req.embedSession) return res.status(404).end()
   next()
 })
 
