@@ -1404,7 +1404,7 @@ const HTML_FREE_CANVAS_ROUTES: readonly [method: string, path: RegExp][] = [
 function canvasRouteTarget(req: express.Request): LoadTarget | undefined {
   const canvasId = String(req.params.id)
   const canvas = store.getCanvas(canvasId)
-  if (!canvas) return undefined
+  if (!canvas || !canvasRole(req.user?.id, canvas)) return undefined
   if (HTML_FREE_CANVAS_ROUTES.some(([method, path]) => req.method === method && path.test(req.path))) return undefined
   const body: unknown = req.body
   /* a ticket for the actor: the frame the browser is about to edit there, so
@@ -1436,6 +1436,8 @@ function frameRouteTarget(req: express.Request): LoadTarget | undefined {
   const frameId = String(req.params.id)
   const canvasId = store.getFrame(frameId)?.canvasId
   if (!canvasId) return undefined
+  const canvas = store.getCanvas(canvasId)
+  if (!canvas || !canvasRole(req.user?.id, canvas)) return undefined
   if ((req.method === 'DELETE' && req.path === '/') || req.path.startsWith('/instances')) return wholeCanvas(canvasId)
   return framesOfCanvas(canvasId, [frameId])
 }
@@ -1446,6 +1448,8 @@ function commentRouteTarget(req: express.Request): LoadTarget | undefined {
   const comment = actions.findComment(String(req.params.id))
   if (!comment) return undefined
   const canvasId = comment.canvasId
+  const canvas = store.getCanvas(canvasId)
+  if (!canvas || !canvasRole(req.user?.id, canvas)) return undefined
   const moveTo = (req.body as { frameId?: unknown } | undefined)?.frameId
   const frameIds = [comment.frameId, moveTo].filter(
     (id): id is string => typeof id === 'string' && store.getFrame(id)?.canvasId === canvasId,
@@ -3709,6 +3713,10 @@ for (const extension of extensions) {
   if (extension.canvasRouter) {
     app.use(
       `/api/canvases/:id/${extension.id}`,
+      (req, res, next) => {
+        if (!requireCanvas(req, res, String(req.params.id), 'view')) return
+        next()
+      },
       extension.canvasRouter({ requireCanvas, takeImportSlot, undoRequest: undoRequestWrites }),
     )
   }

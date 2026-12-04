@@ -446,7 +446,7 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
   }
 
   const server = new McpServer({ name: 'doop-canvas', version: packageJson.version }, { instructions: INSTRUCTIONS })
-  loadToolTargets(server)
+  loadToolTargets(server, (canvasId) => roleAllows(roleOn(canvasId), 'view'))
   registerFramePreview(server)
   /* only for a client that shows the card inside the conversation (embedsPreview) */
   const embedsCard = embedsPreview(clientName)

@@ -22,8 +22,13 @@ function argsCanvases(args: unknown): string[] {
 /** Load the canvases a tool call names and hold them while `run` works, so
  *  tools keep reading the store synchronously and a slow one (an import
  *  waiting on another service) keeps its canvas (store.load, store.hold). */
-export async function withArgsCanvases<T>(args: unknown, run: () => T | Promise<T>, tool = ''): Promise<T> {
-  const canvasIds = argsCanvases(args)
+export async function withArgsCanvases<T>(
+  args: unknown,
+  run: () => T | Promise<T>,
+  tool = '',
+  canRead?: (canvasId: string) => boolean,
+): Promise<T> {
+  const canvasIds = argsCanvases(args).filter((id) => !canRead || canRead(id))
   await Promise.all(canvasIds.map((id) => store.load(id)))
   const releases = canvasIds.map((id) => store.hold(id))
   try {
@@ -42,7 +47,7 @@ export async function withArgsCanvases<T>(args: unknown, run: () => T | Promise<
 /** Every tool registered on `server` from here on loads and holds its
  *  canvases. A tool with an input schema is called with (args, extra), one
  *  without with (extra) alone. */
-export function loadToolTargets(server: McpServer): void {
+export function loadToolTargets(server: McpServer, canRead?: (canvasId: string) => boolean): void {
   type Register = typeof server.registerTool
   type Callback = Parameters<Register>[2]
   const register: Register = server.registerTool.bind(server)
@@ -50,7 +55,7 @@ export function loadToolTargets(server: McpServer): void {
     register(name, config, (async (...params: unknown[]) => {
       const forward = () => (callback as (...forwarded: unknown[]) => unknown)(...params)
       try {
-        return await (params.length > 1 ? withArgsCanvases(params[0], forward, name) : forward())
+        return await (params.length > 1 ? withArgsCanvases(params[0], forward, name, canRead) : forward())
       } catch (error) {
         /* thrown out of the operation, which undid the write: the agent hears why */
         if (error instanceof WriteRefusedError)
