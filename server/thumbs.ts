@@ -21,8 +21,8 @@ import { renderStamp, stampCurrent, type RenderStamp } from './styleVersion.ts'
 /** what the stored thumb was rendered from: the frame's version and what its canvas
  *  supplied to it (styleVersion.ts); absent = unknown */
 const written = new Map<string, RenderStamp>()
-/** in-flight render+persist per frame — concurrent callers share it */
-const pending = new Map<string, Promise<Buffer>>()
+/** in-flight render+persist per frame — concurrent callers share it and its stamp */
+const pending = new Map<string, { buf: Promise<Buffer>; stamp: RenderStamp }>()
 /** background revalidation throttle: an agent saving every few seconds
  *  must not turn each dashboard poll into a Chromium render */
 const lastAttempt = new Map<string, number>()
@@ -52,15 +52,17 @@ async function render(frame: Frame, stamp: RenderStamp): Promise<Buffer> {
   active++
   try {
     const { renderFrame } = await loadScreenshot()
-    /* the html is read when the render starts, not when it was queued */
-    const source = await store.renderSource(frame)
-    stampRender(stamp, source)
-    return await renderFrame(source, Math.min(1, 640 / frame.width), {
-      type: 'jpeg',
-      quality: 70,
-      maxHeight: PREVIEW_MAX_HEIGHT,
-      /* a dashboard tile can wait; an agent's screenshot should not */
-      priority: 'background',
+    /* the html is read when the render starts, not when it was queued, and what the integrations
+       compose into it stays read until the render is done */
+    return await store.withRenderSource(frame, (source) => {
+      stampRender(stamp, source)
+      return renderFrame(source, Math.min(1, 640 / frame.width), {
+        type: 'jpeg',
+        quality: 70,
+        maxHeight: PREVIEW_MAX_HEIGHT,
+        /* a dashboard tile can wait; an agent's screenshot should not */
+        priority: 'background',
+      })
     })
   } finally {
     active--
@@ -68,20 +70,23 @@ async function render(frame: Frame, stamp: RenderStamp): Promise<Buffer> {
   }
 }
 
-/** Render now, persist, and return the bytes. Deduped per frame; rejects on
- *  render failure (the caller decides what a failed render means). */
-export function create(frame: Frame, stamp = renderStamp(frame)): Promise<Buffer> {
+/** Render now, persist, and return the bytes alongside the stamp that the render fills in.
+ *  Deduped per frame: concurrent callers share the in-flight render and its live stamp, so
+ *  dependencies and an `incomplete` mark reach every caller's cache entry. */
+export function createWithStamp(frame: Frame): { buf: Promise<Buffer>; stamp: RenderStamp } {
   const inflight = pending.get(frame.id)
   if (inflight) return inflight
   lastAttempt.set(frame.id, Date.now())
   /* the frame's version is read before the render, what it is supplied as the render reads
      its HTML: a change landing while it runs leaves the thumb stale */
-  const p = render(frame, stamp).then(async (buf) => {
+  const stamp = renderStamp(frame)
+  const buf = render(frame, stamp).then(async (rendered) => {
     /* persist is best-effort: a bucket hiccup must not fail the response
        that only needed the bytes */
     try {
-      if (!dead.has(frame.id)) {
-        await storage.putObject(keyFor(frame.id), buf, 'image/jpeg')
+      /* one made without an integration's data is served, never kept: the next one is made with it */
+      if (!dead.has(frame.id) && !stamp.incomplete) {
+        await storage.putObject(keyFor(frame.id), rendered, 'image/jpeg')
         written.set(frame.id, stamp)
         /* purge may have run during the put — its delete can land before
            our write finishes, so re-check and clean up our own orphan */
@@ -90,11 +95,22 @@ export function create(frame: Frame, stamp = renderStamp(frame)): Promise<Buffer
     } catch (e) {
       console.error(`thumb persist failed for ${frame.id}:`, e)
     }
-    return buf
+    return rendered
   })
-  pending.set(frame.id, p)
-  p.catch(() => {}).finally(() => pending.delete(frame.id))
-  return p
+  const entry = { buf, stamp }
+  pending.set(frame.id, entry)
+  buf
+    .catch(() => {})
+    .finally(() => {
+      if (pending.get(frame.id) === entry) pending.delete(frame.id)
+    })
+  return entry
+}
+
+/** Render now, persist, and return the bytes. Deduped per frame; rejects on
+ *  render failure (the caller decides what a failed render means). */
+export function create(frame: Frame): Promise<Buffer> {
+  return createWithStamp(frame).buf
 }
 
 /** The stored thumbnail, if there is one. When it is stale — or its

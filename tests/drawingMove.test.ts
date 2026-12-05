@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { isElementId } from '../shared/elementId'
 import type { Canvas, Frame } from '../shared/types'
 
 vi.mock('../src/lib/posthog', () => ({ posthog: { capture: vi.fn() } }))
@@ -443,5 +444,190 @@ describe('moving drawings between frames and canvas', () => {
     db.set(source.id, remote)
     await moveDrawing(source, selector, { ...rect, x: 260 }, source.id)
     expect(db.get(source.id)).toEqual(remote)
+  })
+
+  it('sends move copiedElements when moving a stamped drawing into a frame (with clash remapping) and on undo/redo', async () => {
+    const stampedTarget: Frame = {
+      ...base,
+      id: 'stamped-target',
+      html: '<!doctype html>\n<html><head></head><body><h1 data-doop-id="cls111">Existing</h1></body></html>',
+    }
+    const stampedShape: Frame = {
+      ...shape,
+      id: 'stamped-shape',
+      html: '<!doctype html>\n<html><head></head><body data-doop-canvas-element="true" style="margin:0"><div data-doop-drawing="rect" data-doop-id="cls111" style="position:absolute;left:0;top:0;width:100%;height:100%"><span data-doop-id="sub222">Hi</span></div></body></html>',
+    }
+    db.set(stampedTarget.id, { ...stampedTarget })
+    db.set(stampedShape.id, { ...stampedShape })
+    useStore.getState().upsertFrame({ ...stampedTarget })
+    useStore.getState().upsertFrame({ ...stampedShape })
+
+    await moveDrawing(stampedShape, undefined, rect, stampedTarget.id)
+    const updateCall = vi.mocked(api.updateFrame).mock.calls.find(([id]) => id === stampedTarget.id)
+    const claim = updateCall?.[1].copiedElements
+    expect(claim?.reason).toBe('move')
+    expect(claim?.elements).toHaveLength(2)
+    const [first, second] = claim!.elements
+    expect(first!.fromFrameId).toBe(stampedShape.id)
+    expect(first!.fromElementId).toBe('cls111')
+    expect(isElementId(first!.toElementId)).toBe(true)
+    expect(first!.toElementId).not.toBe('cls111')
+    expect(second).toEqual({ fromFrameId: stampedShape.id, fromElementId: 'sub222', toElementId: 'sub222' })
+
+    /* undo recreates standalone frame with reverse move claim */
+    vi.mocked(api.createFrame).mockClear()
+    vi.mocked(api.updateFrame).mockClear()
+    await undo()
+    expect(vi.mocked(api.createFrame)).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(api.createFrame).mock.calls[0]![1].copiedElements).toEqual({
+      reason: 'move',
+      elements: [
+        { fromFrameId: stampedTarget.id, fromElementId: first!.toElementId, toElementId: 'cls111' },
+        { fromFrameId: stampedTarget.id, fromElementId: 'sub222', toElementId: 'sub222' },
+      ],
+    })
+
+    /* redo moves back into target frame with forward move claim */
+    const recreatedId = frames().find((f) => f.id.startsWith('new-'))!.id
+    vi.mocked(api.updateFrame).mockClear()
+    await redo()
+    expect(vi.mocked(api.updateFrame).mock.calls[0]![1].copiedElements).toEqual({
+      reason: 'move',
+      elements: [
+        { fromFrameId: recreatedId, fromElementId: 'cls111', toElementId: first!.toElementId },
+        { fromFrameId: recreatedId, fromElementId: 'sub222', toElementId: 'sub222' },
+      ],
+    })
+  })
+
+  it('sends move copiedElements when detaching a stamped drawing onto the canvas and on undo/redo', async () => {
+    const host: Frame = {
+      ...base,
+      id: 'host',
+      html: '<!doctype html>\n<html><head></head><body><div id="drw" data-doop-drawing="rect" data-doop-id="det111" style="position:absolute;left:10px;top:10px;width:80px;height:80px"></div></body></html>',
+    }
+    db.set(host.id, { ...host })
+    useStore.getState().upsertFrame({ ...host })
+
+    await moveDrawing(host, '#drw', { x: -100, y: 20, width: 80, height: 80 })
+    expect(vi.mocked(api.createFrame)).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(api.createFrame).mock.calls[0]![1].copiedElements).toEqual({
+      reason: 'move',
+      elements: [{ fromFrameId: host.id, fromElementId: 'det111', toElementId: 'det111' }],
+    })
+    const detachedId = frames().find((f) => f.id.startsWith('new-'))!.id
+
+    /* undo restores host with reverse move claim before deleting detached frame */
+    vi.mocked(api.updateFrame).mockClear()
+    vi.mocked(api.deleteFrame).mockClear()
+    await undo()
+    expect(vi.mocked(api.updateFrame).mock.calls[0]![0]).toBe(host.id)
+    expect(vi.mocked(api.updateFrame).mock.calls[0]![1].copiedElements).toEqual({
+      reason: 'move',
+      elements: [{ fromFrameId: detachedId, fromElementId: 'det111', toElementId: 'det111' }],
+    })
+    expect(vi.mocked(api.deleteFrame)).toHaveBeenCalledWith(detachedId)
+
+    /* redo recreates detached frame with forward move claim */
+    vi.mocked(api.createFrame).mockClear()
+    await redo()
+    expect(vi.mocked(api.createFrame)).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(api.createFrame).mock.calls[0]![1].copiedElements).toEqual({
+      reason: 'move',
+      elements: [{ fromFrameId: host.id, fromElementId: 'det111', toElementId: 'det111' }],
+    })
+  })
+
+  it('restores moved links back to the source before rolling back a failed cross-frame drawing move', async () => {
+    const stampedTarget: Frame = {
+      ...base,
+      id: 'rb-target',
+      html: '<!doctype html>\n<html><head></head><body><h1 data-doop-id="cls111">Existing</h1></body></html>',
+    }
+    const stampedShape: Frame = {
+      ...shape,
+      id: 'rb-shape',
+      html: '<!doctype html>\n<html><head></head><body data-doop-canvas-element="true" style="margin:0"><div data-doop-drawing="rect" data-doop-id="cls111" style="position:absolute;left:0;top:0;width:100%;height:100%"></div></body></html>',
+    }
+    db.set(stampedTarget.id, { ...stampedTarget })
+    db.set(stampedShape.id, { ...stampedShape })
+    useStore.getState().upsertFrame({ ...stampedTarget })
+    useStore.getState().upsertFrame({ ...stampedShape })
+
+    const order: string[] = []
+    const baseUpdate = vi.mocked(api.updateFrame).getMockImplementation()!
+    vi.mocked(api.updateFrame).mockImplementation(async (id, patch, expected) => {
+      order.push(`update:${id}:${patch.copiedElements ? 'claim' : 'plain'}`)
+      return baseUpdate(id, patch, expected)
+    })
+    /* simulate a concurrent edit on the standalone shape so deleteFrame fails with 409 */
+    const baseDelete = vi.mocked(api.deleteFrame).getMockImplementation()!
+    vi.mocked(api.deleteFrame).mockImplementationOnce(async (id, expected) => {
+      db.set(stampedShape.id, { ...stampedShape, updatedAt: stampedShape.updatedAt + 1 })
+      order.push(`delete:${id}`)
+      return baseDelete(id, expected)
+    })
+
+    await moveDrawing(stampedShape, undefined, rect, stampedTarget.id)
+
+    /* forward move on target -> failed delete on source -> reverse move on source -> rollback on target */
+    expect(order).toEqual([
+      `update:${stampedTarget.id}:claim`,
+      `delete:${stampedShape.id}`,
+      `update:${stampedShape.id}:claim`,
+      `update:${stampedTarget.id}:plain`,
+    ])
+    const forward = vi.mocked(api.updateFrame).mock.calls[0]![1].copiedElements!
+    const movedId = forward.elements[0]!.toElementId
+    expect(vi.mocked(api.updateFrame).mock.calls[1]![1]).toEqual({
+      copiedElements: {
+        reason: 'move',
+        elements: [{ fromFrameId: stampedTarget.id, fromElementId: movedId, toElementId: 'cls111' }],
+      },
+    })
+  })
+
+  it('restores moved links back to the source before deleting a rolled-back detached drawing', async () => {
+    const host: Frame = {
+      ...base,
+      id: 'rb-host',
+      html: '<!doctype html>\n<html><head></head><body><div id="drw" data-doop-drawing="rect" data-doop-id="det222" style="position:absolute;left:10px;top:10px;width:80px;height:80px"></div></body></html>',
+    }
+    db.set(host.id, { ...host })
+    useStore.getState().upsertFrame({ ...host })
+
+    const order: string[] = []
+    const baseCreate = vi.mocked(api.createFrame).getMockImplementation()!
+    vi.mocked(api.createFrame).mockImplementation(async (canvasId, input) => {
+      order.push('create')
+      return baseCreate(canvasId, input)
+    })
+    const baseUpdate = vi.mocked(api.updateFrame).getMockImplementation()!
+    vi.mocked(api.updateFrame)
+      .mockImplementationOnce(async (id, patch, expected) => {
+        /* conflict on removing drawing from host */
+        db.set(host.id, { ...host, updatedAt: host.updatedAt + 1 })
+        order.push(`update:${id}:remove`)
+        return baseUpdate(id, patch, expected)
+      })
+      .mockImplementation(async (id, patch, expected) => {
+        order.push(`update:${id}:${patch.copiedElements ? 'claim' : 'plain'}`)
+        return baseUpdate(id, patch, expected)
+      })
+    const baseDelete = vi.mocked(api.deleteFrame).getMockImplementation()!
+    vi.mocked(api.deleteFrame).mockImplementation(async (id, expected) => {
+      order.push(`delete:${id}`)
+      return baseDelete(id, expected)
+    })
+
+    await moveDrawing(host, '#drw', { x: -100, y: 20, width: 80, height: 80 })
+
+    expect(order).toEqual(['create', `update:${host.id}:remove`, `update:${host.id}:claim`, 'delete:new-1'])
+    expect(vi.mocked(api.updateFrame).mock.calls[1]![1]).toEqual({
+      copiedElements: {
+        reason: 'move',
+        elements: [{ fromFrameId: 'new-1', fromElementId: 'det222', toElementId: 'det222' }],
+      },
+    })
   })
 })

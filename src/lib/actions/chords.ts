@@ -89,6 +89,81 @@ export function chordHint(chord: Chord, mac = IS_MAC): string {
   return parts.filter(Boolean).join('+')
 }
 
+const PUNCTUATION: Record<string, string> = {
+  '[': 'BracketLeft',
+  '{': 'BracketLeft',
+  ']': 'BracketRight',
+  '}': 'BracketRight',
+  ',': 'Comma',
+  '<': 'Comma',
+  '.': 'Period',
+  '>': 'Period',
+  '/': 'Slash',
+  '?': 'Slash',
+  '\\': 'Backslash',
+  '|': 'Backslash',
+  "'": 'Quote',
+  '"': 'Quote',
+  '=': 'Equal',
+  '+': 'Equal',
+  '-': 'Minus',
+  _: 'Minus',
+  ';': 'Semicolon',
+  ':': 'Semicolon',
+  '`': 'Backquote',
+  '~': 'Backquote',
+  '!': 'Digit1',
+  '@': 'Digit2',
+  '#': 'Digit3',
+  $: 'Digit4',
+  '%': 'Digit5',
+  '^': 'Digit6',
+  '&': 'Digit7',
+  '*': 'Digit8',
+  '(': 'Digit9',
+  ')': 'Digit0',
+  ' ': 'Space',
+}
+const NAMED_BY_LOWER = new Map(
+  [
+    'Enter',
+    'Backspace',
+    'Delete',
+    'Escape',
+    'Tab',
+    'Home',
+    'End',
+    'PageUp',
+    'PageDown',
+    'ArrowUp',
+    'ArrowDown',
+    'ArrowLeft',
+    'ArrowRight',
+  ].map((name) => [name.toLowerCase(), name]),
+)
+
+/** The physical key, as `KeyboardEvent.code` names it (the macOS menu bar's accelerators read it);
+ *  null for a key it has no name for. */
+export function chordCode(chord: Chord): string | null {
+  if (chord.code) return chord.code
+  const key = chord.key ?? ''
+  if (/^[a-z]$/i.test(key)) return `Key${key.toUpperCase()}`
+  if (/^\d$/.test(key)) return `Digit${key}`
+  return PUNCTUATION[key] ?? NAMED_BY_LOWER.get(key.toLowerCase()) ?? null
+}
+
+/* the key and modifiers a chord is pressed with on one platform; off a Mac ⌘ and Ctrl are one */
+function pressedOn(chord: Chord, mac: boolean): string {
+  const key = chordCode(chord) ?? `key:${(chord.key ?? '').toLowerCase()}`
+  const primary = mac ? `${!!chord.mod}${!!chord.ctrl}` : `${!!chord.mod || !!chord.ctrl}`
+  return `${key} ${primary} ${!!chord.alt} ${!!chord.shift}`
+}
+
+/** Whether one key press is both chords, on a Mac or elsewhere. */
+export function chordsClash(a: Chord, b: Chord): boolean {
+  return [true, false].some((mac) => boundOn(a, mac) && boundOn(b, mac) && pressedOn(a, mac) === pressedOn(b, mac))
+}
+
 /** The first chord bound on this platform, for a hint; null when none is. */
 export function firstChord(chords: readonly Chord[] | undefined, mac = IS_MAC): Chord | null {
   return chords?.find((c) => boundOn(c, mac)) ?? null

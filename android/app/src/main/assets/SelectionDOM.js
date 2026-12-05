@@ -1,21 +1,41 @@
-// Runs in an isolated WKWebView world against an inert DOMParser document.
+// Runs in an isolated WebView world against an inert DOMParser document.
 // Frame scripts are never loaded or executed. ID remapping mirrors src/lib/layers.ts.
-globalThis.doopEditSelection = function (html, selector, action, markup) {
-  const doc = new DOMParser().parseFromString(html, 'text/html')
-  const matches = selector ? doc.querySelectorAll(selector) : [doc.body]
-  if (matches.length > 1)
-    throw new Error('This selector matches more than one element. Select the whole frame instead.')
-  const element = matches[0]
-  if (!element) throw new Error('This element has changed. Select it again.')
-  if (action === 'copy') return element.outerHTML
-  if (element.closest('[data-doop-locked]')) throw new Error('Unlock this element before editing it.')
-  if (!doc.body.contains(element)) throw new Error('Select an element inside the frame.')
-  if (element === doc.body && action !== 'paste')
-    throw new Error('Select an element inside the frame, or select the whole frame from Frames.')
+;(() => {
+  const ELEMENT_ID = /^[a-z0-9]{6}$/
+  const ID_ALPHABET = 'abcdefghijklmnopqrstuvwxyz0123456789'
+  const ID_LENGTH = 6
 
-  if (action === 'delete') {
-    element.remove()
-  } else {
+  function newDoopId(taken) {
+    for (;;) {
+      let id = ''
+      if (globalThis.crypto && typeof globalThis.crypto.getRandomValues === 'function') {
+        const bytes = new Uint8Array(ID_LENGTH)
+        globalThis.crypto.getRandomValues(bytes)
+        for (const byte of bytes) id += ID_ALPHABET[byte % ID_ALPHABET.length]
+      } else {
+        for (let i = 0; i < ID_LENGTH; i++) id += ID_ALPHABET[Math.floor(Math.random() * ID_ALPHABET.length)]
+      }
+      if (!taken.has(id)) return id
+    }
+  }
+
+  function editSelection(html, selector, action, markup) {
+    const doc = new DOMParser().parseFromString(html, 'text/html')
+    const matches = selector ? doc.querySelectorAll(selector) : [doc.body]
+    if (matches.length > 1)
+      throw new Error('This selector matches more than one element. Select the whole frame instead.')
+    const element = matches[0]
+    if (!element) throw new Error('This element has changed. Select it again.')
+    if (action === 'copy') return { html: element.outerHTML, copiedIds: [] }
+    if (element.closest('[data-doop-locked]')) throw new Error('Unlock this element before editing it.')
+    if (!doc.body.contains(element)) throw new Error('Select an element inside the frame.')
+    if (element === doc.body && action !== 'paste')
+      throw new Error('Select an element inside the frame, or select the whole frame from Frames.')
+
+    if (action === 'delete') {
+      element.remove()
+      return { html: '<!doctype html>\n' + doc.documentElement.outerHTML, copiedIds: [] }
+    }
     const parent = element === doc.body ? doc.body : element.parentElement
     const source = parent.cloneNode(false)
     source.innerHTML = action === 'duplicate' ? element.outerHTML : markup
@@ -61,6 +81,29 @@ globalThis.doopEditSelection = function (html, selector, action, markup) {
       }
       if (node.localName === 'style') node.textContent = urls(node.textContent)
     }
+    const takenDoopIds = new Set()
+    for (const node of doc.querySelectorAll('[data-doop-id]')) {
+      const id = node.getAttribute('data-doop-id')
+      if (id) takenDoopIds.add(id)
+    }
+    const copyNodes = [copy, ...copy.querySelectorAll('[data-doop-id]')]
+    for (const node of copyNodes) {
+      const id = node.getAttribute('data-doop-id')
+      if (id) takenDoopIds.add(id)
+    }
+    const copiedIds = []
+    for (const node of copyNodes) {
+      const oldId = node.getAttribute('data-doop-id')
+      if (oldId === null) continue
+      if (!ELEMENT_ID.test(oldId)) {
+        node.removeAttribute('data-doop-id')
+        continue
+      }
+      const nextId = newDoopId(takenDoopIds)
+      takenDoopIds.add(nextId)
+      node.setAttribute('data-doop-id', nextId)
+      copiedIds.push({ fromElementId: oldId, toElementId: nextId })
+    }
     if (element === doc.body) element.append(copy)
     else element.after(copy)
     // Table and SVG fragments must survive the same parse the renderer will do.
@@ -74,7 +117,14 @@ globalThis.doopEditSelection = function (html, selector, action, markup) {
     if (parsed.querySelector('body > ' + path.join(' > '))?.outerHTML !== copy.outerHTML) {
       throw new Error('This element cannot be pasted here.')
     }
-    return next
+    return { html: next, copiedIds }
   }
-  return '<!doctype html>\n' + doc.documentElement.outerHTML
-}
+
+  globalThis.doopEditSelection = function (html, selector, action, markup) {
+    return editSelection(html, selector, action, markup).html
+  }
+
+  globalThis.doopEditSelectionWithIds = function (html, selector, action, markup) {
+    return editSelection(html, selector, action, markup)
+  }
+})()

@@ -164,6 +164,68 @@ it('stops a canceled canvas run without stopping another run on the same account
   expect((await second).success).toBe(true)
 })
 
+it('tells a tool call in flight that its run is closing, so a cancel does not wait on a call that never ends', async () => {
+  const runs = new LocalAgentRuns()
+  const signals: (AbortSignal | undefined)[] = []
+  const result = runs.start(
+    'alice',
+    { model: 'default' },
+    harness(
+      (block, signal) =>
+        new Promise((resolve) => {
+          signals.push(signal)
+          /* answers only once it is told to stop, as a bounded integration call does */
+          signal?.addEventListener('abort', () =>
+            resolve({ type: 'tool_result', tool_use_id: block.id, content: 'stopped', is_error: true }),
+          )
+        }),
+    ),
+  )
+  const job = runs.poll('alice', 'desktop')!
+  const call = runs.execute(job.id, job.token, 'create_frame', {})
+  await vi.waitFor(() => expect(signals).toHaveLength(1))
+  await runs.cancel('alice')
+  expect(await call).toMatchObject({ content: 'stopped', is_error: true })
+  expect(await result).toEqual({ success: false, text: 'Local Claude run stopped.', fromDoop: true })
+})
+
+it('closes immediately when start() is given an already-aborted signal instead of stranding the run', async () => {
+  const runs = new LocalAgentRuns()
+  const controller = new AbortController()
+  controller.abort()
+  const result = await runs.start('alice', { model: 'default' }, { ...harness(), signal: controller.signal })
+  expect(result).toEqual({ success: false, text: 'Task stopped.', fromDoop: true })
+  expect(runs.poll('alice', 'desktop')).toBeNull()
+})
+
+it('forwards per-call cancellation signal to execute without closing the run', async () => {
+  const runs = new LocalAgentRuns()
+  const signals: (AbortSignal | undefined)[] = []
+  const runPromise = runs.start(
+    'alice',
+    { model: 'default' },
+    harness(
+      (block, signal) =>
+        new Promise((resolve) => {
+          signals.push(signal)
+          signal?.addEventListener('abort', () =>
+            resolve({ type: 'tool_result', tool_use_id: block.id, content: 'call-canceled', is_error: true }),
+          )
+        }),
+    ),
+  )
+  const job = runs.poll('alice', 'desktop')!
+  const callCancel = new AbortController()
+  const call = runs.execute(job.id, job.token, 'create_frame', {}, callCancel.signal)
+  await vi.waitFor(() => expect(signals).toHaveLength(1))
+  callCancel.abort()
+  expect(await call).toMatchObject({ content: 'call-canceled', is_error: true })
+  /* the run itself is still alive and can finish normally */
+  expect(runs.authorized(job.id, job.token)).toBeDefined()
+  expect(await runs.finish(job.id, 'alice', 'desktop', { success: true, text: 'Done' })).toBe(true)
+  expect(await runPromise).toEqual({ success: true, text: 'Done' })
+})
+
 describe('local Claude job shape', () => {
   it("carries the effort only when one is set, and reads an old shell's refusal for the person", async () => {
     const runs = new LocalAgentRuns()

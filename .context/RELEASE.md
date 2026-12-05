@@ -7,8 +7,12 @@ per package, driven by conventional commits (`release-please-config.json`,
 `.release-please-manifest.json`):
 
 - `.` (the web app) -> "chore(main): release x.y.z" bumps `package.json` + `CHANGELOG.md`;
-  merging it creates the `vX.Y.Z` tag and a GitHub Release. Tag, notes and a Discord post
-  (below) only - nothing is built or deployed from it.
+  merging it creates the `vX.Y.Z` tag and a GitHub Release. Tag, notes, a Discord post
+  (below) and the integration API types at that version (Integration API types, below) -
+  nothing is deployed from it. Doop's version is also the version of its integration APIs: an
+  installed package names the Doop it was built for, and loads on that Doop and later ones of
+  its line (the same minor while 0.x), so a breaking change to them is a breaking change of
+  Doop's (`feat!`).
 - `desktop/` -> "chore(main): release desktop x.y.z" bumps `desktop/package.json`,
   `src-tauri/tauri.conf.json`, `Cargo.toml` + `desktop/CHANGELOG.md`. It cannot bump
   `Cargo.lock`, so `desktop.yml` copies the shell's version line from `Cargo.toml` into the
@@ -55,6 +59,21 @@ format:check, build, test) but does not build or push a container image.
 The CI build uses `bun run --bun build` to match the `oven/bun` Docker build stage,
 where `node` commands run with Bun. Extension tests also build with both runtimes
 and run the Bun-built archive under Node, including its nested runtime dependencies.
+
+Integration packages (`.context/specs/integration-packages.md`): `docker-compose.yml` mounts `./integrations` at
+`/app/integrations` (`DOOP_INTEGRATIONS_DIR`). Each package is a prebuilt folder (`manifest.json`, `server.js`,
+`client.js`, `client.css`, `migrations/`) its author releases; the operator puts it there and restarts the app
+container, and removing one is deleting its folder and restarting (its tables stay). Nothing is rebuilt. Settings reach
+a package as `DOOP_INTEGRATION_<ID>__<NAME>` variables (two underscores before the name). Packages are trusted code with
+the server's and the editor page's access: run only ones you would run as part of Doop. Doop runs one process per
+database (its canvases, rooms and write boundary are in memory, and packages keep state beside them); never run two
+replicas on one database. A deploy that briefly overlaps the old process with the new one is safe: each package's
+migrations run under a Postgres advisory lock, so the second process waits for the first. The Integrations page lists
+what is installed and why anything did not load, and the server logs `[integrations] <id> not loaded: <reason>`. A
+package missing for a while is told, once it is back, of the accounts and canvases deleted meanwhile, and its
+credentials are resealed; until then keep every key in `SECRETS_ENCRYPTION_KEYS` (the boot logs `[secrets] not resealed
+…` while one is waiting). To forget a package removed for good, delete its row in `integration_packages` and its rows in
+`integration_missed_deletions`.
 
 ## Desktop app (Tauri: macOS DMG + Windows NSIS installer + Linux AppImage/.deb/.rpm)
 
@@ -256,6 +275,38 @@ at `https://cursor.com/marketplace/publish`. Cursor must approve the plugin befo
 the public marketplace. No workflow submits or publishes it automatically. Bump the version
 in `cursor-plugin/.cursor-plugin/plugin.json` for plugin updates; full setup and reviewer steps
 live in `cursor-plugin/README.md`.
+
+## Integration API types (npm)
+
+The types integration packages are built against are the npm package `@doop-design/integration-api`, published by
+`.github/workflows/publish-integration-api.yml`. `bun run pack:integration-api` (`scripts/pack-integration-api.mjs`)
+writes it to `integration-api/dist`: declarations only (`index.d.ts` the client API, `server.d.ts` the server API
+with `ServerExtension` and `IntegrationFactory`, `manifest.d.ts`, and under `types/` the Doop declarations those
+reach), `manifest.schema.json` (from the manifest's zod schema, by zod's `z.toJSONSchema`), the manifest
+`integration-api/package.json` with the dependencies the pack works out, `integration-api/README.md` and the
+`LICENSE`.
+
+Its version is Doop's: the pack writes the root `package.json`'s version into the packed manifest, and
+`integration-api/package.json` gives none of its own (the pack refuses one that does). A package's manifest names
+the Doop it was built for as its `apiVersion`, which is the version of these types it installed, and a server
+loads it when it is that Doop or a later one of its line (`INTEGRATION_API_VERSION` in
+`shared/integrationManifest.ts`: the same minor while Doop is 0.x, the same major from 1.0). So an addition to the
+APIs goes out with the release it lands in, and a change that breaks a package is a breaking change of Doop's
+(`feat!`, the minor while 0.x).
+
+It is released with Doop, on the `vX.Y.Z` tag release-please creates for the root package: there is no tag of its
+own. That tag is made with `GITHUB_TOKEN` and so starts no workflow, so release-please.yml's `integration-api` job
+starts the workflow on it by `workflow_dispatch`, as the desktop step starts desktop-release.yml (unless a run on the
+tag exists); a tag pushed by hand, or by release-please with a PAT, starts it by its own `push`. On a tag the
+workflow packs (the pack type-checks what it writes), checks the tag is `v` and the packed version, type-checks a
+sample package against the types with the tsconfig integration-api/README.md gives (`tests/integrationApiPack.test.ts`,
+which also holds that without that tsconfig's `skipLibCheck` only drizzle-orm's own declarations fail) and publishes, unless npm has that version
+already: two starts of one tag take turns (`concurrency`) and the second publishes nothing. A manual run on a
+branch packs and uploads the package as an artifact without publishing. Publishing uses npm trusted publishing
+as the CLI does (see doop CLI (npm) above: `repository.url`, a GitHub-hosted runner, npm 11.5.1 or newer), with the
+same one-time steps by hand: the first publish (`bun run pack:integration-api`, then
+`npm publish ./integration-api/dist --access public`), then the package's Trusted publishing settings naming
+`doop-design`, this repository and `publish-integration-api.yml`.
 
 ## Other workflows
 

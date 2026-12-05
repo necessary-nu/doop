@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { isElementId } from '../shared/elementId'
 import type { Frame } from '../shared/types'
 
 const updateFrame = vi.fn((_id: string, _patch: Partial<Frame>) => Promise.resolve())
@@ -127,28 +128,55 @@ describe('multi-element html edits', () => {
     expect(pasted.querySelector('label')?.htmlFor).toBe(pasted.querySelector('input')?.id)
   })
 
-  it('leaves the comment and link ids on the original: a copy or a paste starts without one', () => {
+  it('leaves the comment and link ids on the original: a copy, paste or clashing move takes a fresh id', () => {
     const marked = page('<section data-doop-id="sec000"><p data-doop-id="par000">in</p></section>')
     const section = 'body:nth-of-type(1) > section:nth-of-type(1)'
     const doc = (html: string) => new DOMParser().parseFromString(html, 'text/html')
-    const duplicated = doc(duplicateElements(marked, [section])!.html)
-    expect([...duplicated.querySelectorAll('section')].map((s) => s.getAttribute('data-doop-id'))).toEqual([
-      'sec000',
-      null,
+    const dupRes = duplicateElements(marked, [section])!
+    const duplicated = doc(dupRes.html)
+    const sectionIds = [...duplicated.querySelectorAll('section')].map((s) => s.getAttribute('data-doop-id'))
+    expect(sectionIds[0]).toBe('sec000')
+    expect(isElementId(sectionIds[1])).toBe(true)
+    expect(sectionIds[1]).not.toBe('sec000')
+    const pIds = [...duplicated.querySelectorAll('p')].map((p) => p.getAttribute('data-doop-id'))
+    expect(pIds[0]).toBe('par000')
+    expect(isElementId(pIds[1])).toBe(true)
+    expect(pIds[1]).not.toBe('par000')
+    expect(dupRes.copiedIds).toEqual([
+      { fromElementId: 'sec000', toElementId: sectionIds[1] },
+      { fromElementId: 'par000', toElementId: pIds[1] },
     ])
-    expect([...duplicated.querySelectorAll('p')].map((p) => p.getAttribute('data-doop-id'))).toEqual(['par000', null])
-    const pasted = doc(insertElements(marked, section, '<p data-doop-id="par000">pasted</p>')!.html)
-    expect([...pasted.querySelectorAll('p')].map((p) => p.getAttribute('data-doop-id'))).toEqual(['par000', null])
+
+    const pasteRes = insertElements(marked, section, '<p data-doop-id="par000">pasted</p>')!
+    const pasted = doc(pasteRes.html)
+    const pastedIds = [...pasted.querySelectorAll('p')].map((p) => p.getAttribute('data-doop-id'))
+    expect(pastedIds[0]).toBe('par000')
+    expect(isElementId(pastedIds[1])).toBe(true)
+    expect(pastedIds[1]).not.toBe('par000')
+    expect(pasteRes.copiedIds).toEqual([{ fromElementId: 'par000', toElementId: pastedIds[1] }])
+
     /* a layer moving in (from a duplicated frame) keeps its id only while this document is free of it */
     const paragraph = `${section} > p:nth-of-type(1)`
-    const clash = doc(
-      placeElement(marked, { selector: paragraph, place: 'before' }, '<p data-doop-id="par000">moved</p>')!.html,
-    )
-    expect([...clash.querySelectorAll('p')].map((p) => p.getAttribute('data-doop-id'))).toEqual([null, 'par000'])
-    const free = doc(
-      placeElement(marked, { selector: paragraph, place: 'before' }, '<p data-doop-id="new000">moved</p>')!.html,
-    )
+    const clashRes = placeElement(
+      marked,
+      { selector: paragraph, place: 'before' },
+      '<p data-doop-id="par000">moved</p>',
+    )!
+    const clash = doc(clashRes.html)
+    const clashIds = [...clash.querySelectorAll('p')].map((p) => p.getAttribute('data-doop-id'))
+    expect(isElementId(clashIds[0])).toBe(true)
+    expect(clashIds[0]).not.toBe('par000')
+    expect(clashIds[1]).toBe('par000')
+    expect(clashRes.copiedIds).toEqual([{ fromElementId: 'par000', toElementId: clashIds[0] }])
+
+    const freeRes = placeElement(
+      marked,
+      { selector: paragraph, place: 'before' },
+      '<p data-doop-id="new000">moved</p>',
+    )!
+    const free = doc(freeRes.html)
     expect([...free.querySelectorAll('p')].map((p) => p.getAttribute('data-doop-id'))).toEqual(['new000', 'par000'])
+    expect(freeRes.copiedIds).toEqual([{ fromElementId: 'new000', toElementId: 'new000' }])
   })
 
   it('copies in document order and pastes the layers together', () => {

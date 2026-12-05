@@ -18,6 +18,7 @@ import { importSources } from '../importSourceList'
 import { posthog } from '../../lib/posthog'
 import { cn } from '@/lib/utils'
 import { Button } from '../ui/button'
+import { ErrorBoundary, ErrorFallback } from '../ui/error-boundary'
 import { ArrowLeftIcon } from '../ui/icons'
 import { SelectionBar, SelectionBarAction } from '../ui/selection-bar'
 import { Input } from '../ui/input'
@@ -287,7 +288,17 @@ export function ImportModal({
     >
       <>
         {integrationReview ? (
-          integrationReview
+          <ErrorBoundary
+            resetKey={integrationReview}
+            fallback={(retry) => (
+              <>
+                <ErrorFallback retry={retry} />
+                <ImportStepFooter onBack={() => setIntegrationReview(null)} />
+              </>
+            )}
+          >
+            {integrationReview}
+          </ErrorBoundary>
         ) : repoGuide && repoReview ? (
           <RepoAgentGuide
             canvasId={canvasId}
@@ -496,18 +507,28 @@ export function ImportModal({
                 onBack={() => setSource(null)}
               />
             ) : (
-              clientIntegrations.map(
+              clientIntegrations().map(
                 (integration) =>
                   integration.id === source &&
                   integration.ImportSection && (
-                    <integration.ImportSection
+                    /* a package's screen is its own code: one that fails leaves the way back */
+                    <ErrorBoundary
                       key={integration.id}
-                      canvasId={canvasId}
-                      setReview={setIntegrationReview}
-                      onImporting={onImporting}
-                      onClose={onClose}
-                      onBack={() => setSource(null)}
-                    />
+                      fallback={(retry) => (
+                        <>
+                          <ErrorFallback retry={retry} />
+                          <ImportStepFooter onBack={() => setSource(null)} />
+                        </>
+                      )}
+                    >
+                      <integration.ImportSection
+                        canvasId={canvasId}
+                        setReview={setIntegrationReview}
+                        onImporting={onImporting}
+                        onClose={onClose}
+                        onBack={() => setSource(null)}
+                      />
+                    </ErrorBoundary>
                   ),
               )
             )}

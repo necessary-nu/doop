@@ -477,6 +477,13 @@
       "when": 1796293126019,
       "tag": "0068_cli_agent_preferences",
       "breakpoints": true
+    },
+    {
+      "idx": 69,
+      "version": "7",
+      "when": 1796420936148,
+      "tag": "0069_integration_absence",
+      "breakpoints": true
     }
   ]
 }

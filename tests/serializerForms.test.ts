@@ -90,7 +90,9 @@ const revs = (canvasId: string) => defsOf(canvasId).map((each) => `${each.name}@
 
 /** What the write pipeline makes of this HTML, as a save of it would store it in memory. */
 function written(canvas: Canvas, frameId: string, source: string): string {
-  return transaction(() => sourceHtml(canvas.id, prepareFrameHtml(canvas, frameId, source, 'Tester', source).html))
+  return transaction(() =>
+    sourceHtml({ id: frameId, canvasId: canvas.id }, prepareFrameHtml(canvas, frameId, source, 'Tester', source).html),
+  )
 }
 
 /** The canvas as a server on parse5 8.0 left it: every definition's template and kept revisions,

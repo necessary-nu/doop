@@ -2,9 +2,9 @@ import { useStore } from './store'
 import { frameHtmlReady } from './pages'
 import type { InstanceSettings, InstanceSettingsPatch } from '../../shared/instanceSettings'
 import { beginFrameSave } from './frameSaves'
-import { COMPOSES_HEADER } from '../../shared/frameCompose'
-import { frameSource } from './frameCompose'
+import { canvasSource, composesHeaders, frameSource, IntegrationStripError } from './frameCompose'
 import type { StackWrite } from '../../shared/frameStack'
+import type { ElementCopyClaim, FrameCopyClaim } from '../../shared/frameCopy'
 import type {
   CliAgentId,
   CliAgentPreference,
@@ -42,6 +42,7 @@ import type {
   WorkspaceSummary,
 } from '../../shared/types'
 import type { Automation, AutomationRun, AutomationTrigger, Schedule, Step } from '../../shared/automations'
+import type { IntegrationPackageStatus } from '../../shared/integrationManifest'
 import type { BillingInterval, Plan } from '../../shared/billing'
 import type { LinkAccess } from '../../shared/canvasRole'
 import type { CommentAnchorInput } from '../../shared/comments'
@@ -437,6 +438,8 @@ export interface IntegrationsStatus {
     connectedAt?: number
     expiresAt?: number | null
   }
+  /** every folder of the server's integrations directory, loaded or not */
+  packages: IntegrationPackageStatus[]
 }
 import { getIdentity } from './identity'
 
@@ -465,6 +468,10 @@ function actor() {
   return { clientId, name, kind: 'user' as const }
 }
 
+function copiedElementsOrUndefined(claim: ElementCopyClaim | undefined): ElementCopyClaim | undefined {
+  return claim?.elements.length ? claim : undefined
+}
+
 export class ApiError extends Error {
   status: number
   body: Record<string, unknown>
@@ -472,7 +479,9 @@ export class ApiError extends Error {
     super(`${status} ${text}`)
     this.status = status
     try {
-      this.body = JSON.parse(text)
+      const parsed: unknown = JSON.parse(text)
+      this.body =
+        parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {}
     } catch {
       this.body = {}
     }
@@ -507,8 +516,8 @@ export function errorMessage(err: unknown, fallback: string): string {
 
 export async function req<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
-    /* this client composes frames itself, so answers carry their source */
-    headers: { 'Content-Type': 'application/json', [COMPOSES_HEADER]: '1' },
+    /* this client composes frames itself, so answers carry their source with the parts it does not compose */
+    headers: { 'Content-Type': 'application/json', ...composesHeaders() },
     ...init,
   })
   if (!res.ok) throw new ApiError(res.status, await res.text())
@@ -763,30 +772,58 @@ export const api = {
       pages: import('../../shared/types').CanvasPageInfo[]
       frames: Frame[]
     }>(`/api/canvases/${canvasId}/pages/${pageId}/duplicate`, { method: 'POST' }),
-  createFrame: (canvasId: string, input: Partial<Frame> & { name: string }) =>
-    req<Frame>(`/api/canvases/${canvasId}/frames`, {
+  /** `copiedFrom`: the frame this one is made from (a copy, or a deleted frame undo brings back),
+   *  for the integrations that keep data per frame. `copiedElements`: stamped elements copied or
+   *  moved into this frame from elsewhere. */
+  createFrame: (
+    canvasId: string,
+    input: Partial<Frame> & { name: string; copiedFrom?: FrameCopyClaim; copiedElements?: ElementCopyClaim },
+  ) => {
+    const { copiedElements: rawCopied, ...rest } = input
+    const copiedElements = copiedElementsOrUndefined(rawCopied)
+    return req<Frame>(`/api/canvases/${canvasId}/frames`, {
       method: 'POST',
       body: JSON.stringify({
         pageId:
           useStore.getState().canvas?.id === canvasId ? (useStore.getState().activePageId ?? undefined) : undefined,
-        ...input,
-        ...(typeof input.html === 'string' ? { html: frameSource(input.html) } : {}),
+        ...rest,
+        ...(typeof rest.html === 'string' ? { html: canvasSource(rest.html) } : {}),
+        ...(copiedElements ? { copiedElements } : {}),
         actor: actor(),
       }),
-    }),
-  updateFrame: async (frameId: string, patch: Partial<Frame>, expectedUpdatedAt?: number) => {
+    })
+  },
+  updateFrame: async (
+    frameId: string,
+    patch: Partial<Frame> & { copiedElements?: ElementCopyClaim },
+    expectedUpdatedAt?: number,
+  ) => {
     /* HTML made from a frame whose page this browser has not read (or holds
        stale) would save a blank or old design over the real one */
     if (patch.html !== undefined && !frameHtmlReady(useStore.getState(), frameId))
       throw new Error('This page is still loading; try again in a moment.')
-    const finish = ['html', 'width', 'height'].some((key) => key in patch) ? beginFrameSave(frameId) : () => {}
     /* only ever a frame's source leaves this browser: on a canvas on an actor the edit
-       is stored as sent, with no server pass to take composed blocks out again */
-    const sent = patch.html === undefined ? patch : { ...patch, html: frameSource(patch.html) }
+       is stored as sent, with no server pass to take composed blocks out again. A package's part
+       that cannot be taken out refuses the save, said where the person sees it */
+    const { copiedElements: rawCopied, ...framePatch } = patch
+    const copiedElements = copiedElementsOrUndefined(rawCopied)
+    let sent: Partial<Frame> = framePatch
+    try {
+      if (framePatch.html !== undefined) sent = { ...framePatch, html: frameSource(framePatch.html, frameId) }
+    } catch (error) {
+      if (error instanceof IntegrationStripError) useStore.getState().pushNotice(error.message)
+      throw error
+    }
+    const finish = ['html', 'width', 'height'].some((key) => key in framePatch) ? beginFrameSave(frameId) : () => {}
     try {
       return await req<Frame>('/api/frames/' + frameId, {
         method: 'PATCH',
-        body: JSON.stringify({ ...sent, expectedUpdatedAt, actor: actor() }),
+        body: JSON.stringify({
+          ...sent,
+          ...(copiedElements ? { copiedElements } : {}),
+          expectedUpdatedAt,
+          actor: actor(),
+        }),
       })
     } finally {
       finish()
@@ -1106,7 +1143,6 @@ export const api = {
     }),
   /* integrations: per-user connections to outside services */
   integrations: () => req<IntegrationsStatus>('/api/integrations'),
-  automationLinearTeams: () => req<{ id: string; name: string; key: string }[]>('/api/integrations/linear/teams'),
   disconnectMeta: () => req<IntegrationsStatus>('/api/integrations/meta', { method: 'DELETE' }),
 }
 

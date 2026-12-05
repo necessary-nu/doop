@@ -68,4 +68,34 @@ class ModelTest {
         assertEquals(300f,snapFrame(f,302f,0f,listOf(other),1f).guideX)
         assertEquals(302f,snapFrame(f,302f,0f,listOf(other.copy(hidden=true)),1f).x)
     }
+    @Test fun copiedElementsPatchPreservesAllEntriesWithoutTruncation() {
+        assertNull(SelectionActions.copiedElementsPatch("paste","frame-1",emptyList()))
+        assertNull(SelectionActions.copiedElementsPatch("paste","",listOf("abc123" to "def456")))
+        val patch=SelectionActions.copiedElementsPatch("duplicate","frame-1",listOf("abc123" to "def456","111111" to "222222"))!!
+        assertEquals("duplicate",patch.getString("reason"))
+        val elements=patch.getJSONArray("elements")
+        assertEquals(2,elements.length())
+        assertEquals("frame-1",elements.getJSONObject(0).getString("fromFrameId"))
+        assertEquals("abc123",elements.getJSONObject(0).getString("fromElementId"))
+        assertEquals("def456",elements.getJSONObject(0).getString("toElementId"))
+        val many=(1..650).map { "a%05d".format(it) to "b%05d".format(it) }
+        val big=SelectionActions.copiedElementsPatch("paste","frame-1",many)!!.getJSONArray("elements")
+        assertEquals(650,big.length())
+        assertEquals("a00501",big.getJSONObject(500).getString("fromElementId"))
+        assertEquals("b00650",big.getJSONObject(649).getString("toElementId"))
+    }
+    @Test fun inversePatchNeverRecordsCopiedElements() {
+        val before=Frame("f","c","Before",0f,0f,100f,200f,"<p>old</p>").body()
+        val patch=obj("html" to "<p>new</p>","copiedElements" to SelectionActions.copiedElementsPatch("duplicate","f",listOf("abc123" to "def456")))
+        val inverse=inversePatch(patch,before)
+        assertEquals("<p>old</p>",inverse.getString("html"))
+        assertFalse(inverse.has("copiedElements"))
+    }
+    @Test fun frameSourceParseReadsUncomposedHtmlAndDefaults() {
+        val frame=Frame("f","c","Card",0f,0f,100f,200f,"<p>composed</p>",updatedAt=42L)
+        val parsed=FrameSource.parse(JSONObject("""{"html":"<p>source</p>","updatedAt":99,"composed":true}"""),frame)
+        assertEquals(FrameSource("<p>source</p>",99L,true),parsed)
+        val minimal=FrameSource.parse(JSONObject("""{"html":""}"""),frame)
+        assertEquals(FrameSource("",42L,false),minimal)
+    }
 }

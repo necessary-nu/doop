@@ -1,5 +1,5 @@
 import express from 'express'
-import { and, desc, eq, inArray, isNotNull, lte, ne } from 'drizzle-orm'
+import { and, desc, eq, inArray, isNotNull, isNull, lte, ne } from 'drizzle-orm'
 import { nanoid } from 'nanoid'
 import { db } from './db/index.ts'
 import { automationApprovals, automationRuns, automations, tasks } from './db/schema.ts'
@@ -14,10 +14,14 @@ import { normalizePipeline, roleName } from '../shared/agents.ts'
 import { rosterFor } from './customAgents.ts'
 import type { AgentTask } from '../shared/types.ts'
 import { env } from './env.ts'
+import { HookTimeoutError, withinBound } from './integrationHooks.ts'
+import { runWithWriteGuard, WriteRefusedError } from './writeRefusal.ts'
 import {
   MAX_NAME,
   automationQueuedBy,
   incompleteReason,
+  isAgentStep,
+  isPullStep,
   nextRunAt,
   normalizeSchedule,
   narrowStepRoles,
@@ -28,6 +32,7 @@ import {
   type Automation,
   type AutomationRun,
   type Step,
+  type StepRules,
 } from '../shared/automations.ts'
 
 /** Workflows share one durable runner for schedules and design approvals.
@@ -41,6 +46,14 @@ const TICK_MS = 60_000
 const RUNS_PAGE = 20
 /** the number of runs kept per automation; older ones are pruned on write */
 const RUNS_KEEP = 100
+
+/** An integration's step is checked by that integration's `automationStep`, and only an integration
+ *  that can run the step (`runAutomationAction`) counts as installed for it: a step nothing runs is
+ *  refused when saved and keeps its automation off the schedule. */
+const stepRules: StepRules = (type) => {
+  const extension = extensions.find((e) => e.id === type)
+  return extension?.runAutomationAction ? extension.automationStep : undefined
+}
 
 /* ------------------------------------------------------------------ */
 /* Rows                                                                */
@@ -119,13 +132,46 @@ async function getAutomation(ownerId: string, id: string): Promise<Automation | 
   return toAutomation(row, last.get(row.id))
 }
 
+/** The step rules the schedule is kept by: a step whose integration is not loaded counts as ready, since its
+ *  fields were checked when it was saved and a package can be missing for a boot (a folder being replaced, a
+ *  package refused until it is fixed). Its occurrence still fires, and its run fails saying the integration is
+ *  not installed; dropping the schedule instead would keep the automation off it after the package is back. */
+const schedulingRules: StepRules = (type) => stepRules(type) ?? {}
+
 /** When the scheduler should fire this row next — null while it can't run. */
 function scheduleNext(
   row: Pick<AutomationRow, 'enabled' | 'schedule' | 'steps' | 'trigger'>,
   after = Date.now(),
 ): number | null {
-  if (!row.enabled || row.trigger.type === 'approval' || incompleteReason(row.steps, row.trigger)) return null
+  if (!row.enabled || row.trigger.type === 'approval' || incompleteReason(row.steps, row.trigger, schedulingRules))
+    return null
   return nextRunAt(row.schedule, after)
+}
+
+/** Put back on the schedule every scheduled automation that can run but has no next run: one whose package
+ *  was missing, or whose package's check threw, when a tick or a save last scheduled it. Called once the
+ *  packages have loaded; each row is set only while it still has none, so a save meanwhile wins. */
+async function rescheduleAutomations(now = Date.now()): Promise<number> {
+  const rows = await db
+    .select()
+    .from(automations)
+    .where(and(eq(automations.enabled, true), isNull(automations.nextRunAt)))
+  let rescheduled = 0
+  for (const row of rows) {
+    try {
+      const next = scheduleNext(row, now)
+      if (next === null) continue
+      const set = await db
+        .update(automations)
+        .set({ nextRunAt: next })
+        .where(and(eq(automations.id, row.id), isNull(automations.nextRunAt)))
+        .returning({ id: automations.id })
+      rescheduled += set.length
+    } catch (err) {
+      console.error('[automations] could not reschedule', row.id, err)
+    }
+  }
+  return rescheduled
 }
 
 /** Every step's canvas must be one the owner durably reaches — a share-link
@@ -168,7 +214,7 @@ function parseInput(
   let steps: Step[]
   if (body.steps === undefined) steps = current?.steps ?? []
   else {
-    const parsed = normalizeSteps(body.steps)
+    const parsed = normalizeSteps(body.steps, stepRules)
     if (typeof parsed === 'string') return parsed
     steps = narrowStepRoles(parsed, (canvasId) => rosterFor(store.getCanvas(canvasId)))
   }
@@ -225,7 +271,8 @@ export async function updateAutomation(
     if (
       JSON.stringify(current.trigger) !== JSON.stringify(parsed.trigger) ||
       (!current.enabled && parsed.enabled) ||
-      (incompleteReason(current.steps, current.trigger) && !incompleteReason(parsed.steps, parsed.trigger))
+      (incompleteReason(current.steps, current.trigger, stepRules) &&
+        !incompleteReason(parsed.steps, parsed.trigger, stepRules))
     )
       patch.approvalSince = now
     const [row] = await tx.update(automations).set(patch).where(eq(automations.id, id)).returning()
@@ -462,7 +509,7 @@ export async function advanceRun(id: string): Promise<void> {
       const [row] = await db.select().from(automations).where(eq(automations.id, run.automationId))
       if (!row || !row.enabled) throw new StepError('The automation was turned off or deleted')
       if (await isBanned(row.ownerId)) throw new StepError('The automation owner’s account is suspended')
-      const incomplete = incompleteReason(state.steps)
+      const incomplete = incompleteReason(state.steps, undefined, stepRules)
       if (incomplete) throw new StepError(incomplete)
       const bad = checkCanvases(row.ownerId, state.steps)
       if (bad) throw new StepError(bad)
@@ -486,7 +533,7 @@ export async function advanceRun(id: string): Promise<void> {
           return
         }
         state.summaries.push(
-          `Completed ${step.type === 'agent' ? step.title || roleName(step.roles[0], rosterFor(store.getCanvas(step.canvasId))) : 'design task'}`,
+          `Completed ${isAgentStep(step) ? step.title || roleName(step.roles[0], rosterFor(store.getCanvas(step.canvasId))) : 'design task'}`,
         )
         for (const frameId of (task.frameIds ?? '').split(',').filter(Boolean)) {
           if (store.getFrame(frameId)?.canvasId === step.canvasId && state.links.length < 30)
@@ -496,21 +543,22 @@ export async function advanceRun(id: string): Promise<void> {
       } else {
         state.dispatching = true
         if (!(await save({ state }))) throw new StepError('The automation was stopped before dispatch')
-        if (step.type === 'agent') {
+        if (isAgentStep(step)) {
           await queueAgent(row, run, state, step)
           return
         }
-        if (step.type === 'pull') {
+        if (isPullStep(step)) {
           state.summaries.push(
             await runPull(row, step, `${(await getUserName(row.ownerId)) ?? 'Automation'} · ${row.name}`),
           )
         } else {
           const extension = extensions.find((e) => e.id === step.type)
           if (!extension?.runAutomationAction) throw new StepError(`No integration handles ${step.type}`)
-          const result = await extension.runAutomationAction(step, {
-            ownerId: row.ownerId,
-            context: runContext(state, step.canvasId),
-          })
+          const result = await boundedAction(
+            () =>
+              extension.runAutomationAction!(step, { ownerId: row.ownerId, context: runContext(state, step.canvasId) }),
+            step.type,
+          )
           state.summaries.push(result.summary)
           if (result.url) state.links.push(result.url)
         }
@@ -548,6 +596,26 @@ export async function advanceRun(id: string): Promise<void> {
   }
 }
 
+/** An integration's step, within DOOP_INTEGRATIONS_ACTION_MS: one that never answers would hold one of the
+ *  WORKFLOW_CONCURRENCY workers for good. Past the bound its run fails and its Doop write guard trips so
+ *  later canvas writes from the timed-out call are refused; any external call it already sent may still
+ *  reach its outside service, so the failure says to check there, as an interrupted step's does. */
+async function boundedAction<T>(work: () => Promise<T>, type: string): Promise<T> {
+  const ms = env.DOOP_INTEGRATIONS_ACTION_MS
+  return runWithWriteGuard(
+    () => new WriteRefusedError(`The ${type} step took longer than ${ms} ms and was stopped`),
+    async (stopWrites) => {
+      try {
+        return await withinBound(work(), `The ${type} step`, ms)
+      } catch (error) {
+        if (!(error instanceof HookTimeoutError)) throw error
+        stopWrites()
+        throw new StepError(`${error.message}. It may still finish: check its destination before running it again.`)
+      }
+    },
+  )
+}
+
 /** Approval runs claim durable receipts under the automation lock. Scheduled and
  * manual runs share the same execution path and wait for agent results. */
 export async function runAutomation(
@@ -566,7 +634,7 @@ export async function runAutomation(
     if (opts.scheduled && row.trigger.type !== 'schedule') return undefined
     const sources: ApprovedSource[] = []
     if (row.trigger.type === 'approval') {
-      if (incompleteReason(row.steps, row.trigger)) return undefined
+      if (incompleteReason(row.steps, row.trigger, stepRules)) return undefined
       const canvas = store.getCanvas(row.trigger.canvasId)
       if (!canvas || !hasDurableCanvasAccess(row.ownerId, canvas)) return undefined
       const receipts = await tx
@@ -703,30 +771,43 @@ async function pruneRuns(automationId: string): Promise<void> {
  *  read — so with several server replicas on one database exactly one of
  *  them runs each occurrence, and a crash mid-run costs that occurrence
  *  rather than leaving a stuck row. */
-async function tick(now = Date.now()): Promise<number> {
+export async function tick(now = Date.now()): Promise<number> {
   const due = await db
     .select()
     .from(automations)
     .where(and(eq(automations.enabled, true), isNotNull(automations.nextRunAt), lte(automations.nextRunAt, now)))
   let fired = 0
   for (const row of due) {
-    if (row.nextRunAt === null) continue
-    const claimed = await db
-      .update(automations)
-      .set({ nextRunAt: scheduleNext(row, now) })
-      .where(and(eq(automations.id, row.id), eq(automations.nextRunAt, row.nextRunAt)))
-      .returning({ id: automations.id })
-    if (claimed.length === 0) continue
-    fired++
-    runAutomation(row.id, { scheduled: true }).catch((err) => console.error('[automations] run failed', row.id, err))
+    /* one row's failure is its own: every other due row still fires */
+    try {
+      if (await fire(row, now)) fired++
+    } catch (err) {
+      console.error('[automations] could not fire', row.id, err)
+    }
   }
   return fired
+}
+
+/** Claim one due row's occurrence and start its run; false when another tick claimed it first. */
+async function fire(row: AutomationRow, now: number): Promise<boolean> {
+  if (row.nextRunAt === null) return false
+  const claimed = await db
+    .update(automations)
+    .set({ nextRunAt: scheduleNext(row, now) })
+    .where(and(eq(automations.id, row.id), eq(automations.nextRunAt, row.nextRunAt)))
+    .returning({ id: automations.id })
+  if (claimed.length === 0) return false
+  runAutomation(row.id, { scheduled: true }).catch((err) => console.error('[automations] run failed', row.id, err))
+  return true
 }
 
 let timer: NodeJS.Timeout | undefined
 
 export function startScheduler(): void {
   if (timer) return
+  rescheduleAutomations()
+    .then((n) => n && console.log(`[automations] ${n} automation(s) put back on the schedule`))
+    .catch((err) => console.error('[automations] rescheduling failed', err))
   timer = setInterval(() => {
     tick().catch((err) => console.error('[automations] tick failed', err))
   }, TICK_MS)

@@ -3,7 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 vi.mock('../src/lib/posthog', () => ({ posthog: { capture: vi.fn() } }))
 
-const { ACTIONS, dispatchActionKey, setActionHost } = await import('../src/lib/actions/registry')
+const { canvasActions, dispatchActionKey, setActionHost } = await import('../src/lib/actions/registry')
+const { registerIntegration, unregisterIntegrations } = await import('../src/integrations')
 const { TOOLS } = await import('../src/lib/tools')
 const { boundOn } = await import('../src/lib/actions/chords')
 const { useStore } = await import('../src/lib/store')
@@ -62,15 +63,36 @@ function stubHost(): ActionHost {
 }
 
 describe('the action list', () => {
+  /* an integration package's commands join the list, and are held to the same rules: this one is
+     named like a built-in, which its integration's id keeps apart */
+  beforeEach(() =>
+    registerIntegration({
+      id: 'loc',
+      name: () => 'Localise',
+      actions: [
+        {
+          id: 'duplicate',
+          label: () => 'Flip language',
+          menu: 'object',
+          section: 90,
+          keys: [{ code: 'KeyJ', mod: true, alt: true, shift: true }],
+          run: () => {},
+        },
+      ],
+    }),
+  )
+  afterEach(() => unregisterIntegrations())
+
   it('names every action once', () => {
-    const ids = ACTIONS.map((a) => a.id)
+    const ids = canvasActions().map((a) => a.id)
+    expect(ids).toContain('loc:duplicate')
     expect(new Set(ids).size).toBe(ids.length)
   })
 
   it.each([true, false])('binds no chord twice, nor a tool’s key (Mac: %s)', (mac) => {
     const seen = new Map<string, string>()
     for (const tool of TOOLS) seen.set(tool.key.toLowerCase(), `tool ${tool.id}`)
-    for (const action of ACTIONS) {
+    for (const action of canvasActions()) {
       for (const chord of (action.keys ?? []).filter((c) => boundOn(c, mac))) {
         const id = chordId(chord, mac)
         expect(seen.get(id), `${action.id} takes ${id}`).toBeUndefined()

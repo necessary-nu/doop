@@ -1,10 +1,12 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { describe, expect, it, vi } from 'vitest'
-import { buildMcpServer } from '../server/mcp.ts'
+import { buildMcpServer, doopMcpToolNames } from '../server/mcp.ts'
 import { FRAME_PREVIEW_URI } from '../server/chatgptApp.ts'
 import { IMAGE_PROVIDER_NOTE } from '../server/imageGen.ts'
-import { RESIDENT_TOOLS } from '../server/resident.ts'
+import { RESIDENT_TOOL_NAMES, RESIDENT_TOOLS } from '../server/resident.ts'
+import { extensions } from '../server/extensions.ts'
+import { captureTools, LISTING_HELPERS, packageToolRefusal } from '../server/integrationTools.ts'
 import { MAX_DECISION_CHARS } from '../shared/designDecisions.ts'
 import packageJson from '../package.json' with { type: 'json' }
 
@@ -431,6 +433,35 @@ describe('MCP ChatGPT app contract', () => {
       /* start=true clears the frame; find-and-replace can delete content */
       expect(byName.append_frame_html!.annotations!.destructiveHint).toBe(true)
       expect(byName.edit_frame_html!.annotations!.destructiveHint).toBe(true)
+    } finally {
+      await close()
+    }
+  })
+
+  /* an installed package is refused at boot for any of these (server/integrationLoader.ts); a
+     built-in is held to them here, against Doop's tools on both surfaces and the other built-ins' */
+  it('holds the built-in integrations’ tools to the rules a package is refused for', () => {
+    const doop = [...doopMcpToolNames(), ...RESIDENT_TOOL_NAMES]
+    expect(doop).toEqual(expect.arrayContaining(['get_canvas', 'delete_frame', 'screenshot_frame']))
+    for (const extension of extensions) {
+      const taken = new Map(doop.map((name) => [name, "Doop's"]))
+      for (const other of extensions.filter((candidate) => candidate !== extension))
+        for (const tool of captureTools(other, LISTING_HELPERS)) taken.set(tool.name, `the ${other.id} integration's`)
+      expect(packageToolRefusal(extension, taken), extension.id).toBeUndefined()
+    }
+  })
+
+  it("lists Doop's own MCP tools apart from the integrations'", async () => {
+    const own = doopMcpToolNames()
+    expect(own).not.toContain('get_linear_issue')
+    const { client, close } = await connected()
+    try {
+      const { tools } = await client.listTools()
+      const listed = tools.map((tool) => tool.name)
+      expect(listed.slice(0, own.length)).toEqual(own)
+      expect(listed.slice(own.length)).toEqual(
+        extensions.flatMap((extension) => captureTools(extension, LISTING_HELPERS).map((tool) => tool.name)),
+      )
     } finally {
       await close()
     }

@@ -2,7 +2,14 @@ import { beforeEach, describe, expect, it } from 'vitest'
 import type { ComponentDef } from '../shared/components.ts'
 import type { DesignToken } from '../shared/designTokens.ts'
 import type { Canvas, Frame } from '../shared/types.ts'
-import { legacyFrame, rememberTokens, restyledFrames, type SentFrames } from '../server/legacyFrames.ts'
+import {
+  COMPOSES_NOTHING,
+  frameForClient,
+  rememberTokens,
+  restyledFrames,
+  type Composes,
+  type SentFrames,
+} from '../server/legacyFrames.ts'
 
 /**
  * What a shared-style change sends to connections that cannot compose: the frames whose
@@ -26,11 +33,12 @@ const button = {
 const frame = (id: string, html: string) => ({ id, canvasId: 'c', name: id, html }) as Frame
 
 let canvas: Canvas
-let viewers: { sent: SentFrames }[]
+let viewers: { sent: SentFrames; composes: Composes }[]
 
 /** every viewer has been sent every frame, as an init does */
 function sendAll() {
-  for (const viewer of viewers) for (const f of canvas.frames) viewer.sent.set(f.id, legacyFrame(canvas, f).key)
+  for (const viewer of viewers)
+    for (const f of canvas.frames) viewer.sent.set(f.id, frameForClient(canvas, f, COMPOSES_NOTHING).key)
 }
 const restyled = (change: Parameters<typeof restyledFrames>[1]) =>
   restyledFrames(canvas, change, viewers).map((entry) => [entry.frame.id, entry.to.length])
@@ -50,7 +58,10 @@ beforeEach(() => {
       frame('plain', '<p>nothing shared</p>'),
     ],
   } as Canvas
-  viewers = [{ sent: new Map() }, { sent: new Map() }]
+  viewers = [
+    { sent: new Map(), composes: COMPOSES_NOTHING },
+    { sent: new Map(), composes: COMPOSES_NOTHING },
+  ]
   rememberTokens(canvas)
   sendAll()
 })

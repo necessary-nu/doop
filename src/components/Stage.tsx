@@ -36,6 +36,7 @@ import { SnapGuides } from './SnapGuides'
 import { GuideLines, Rulers } from './Rulers'
 import { useIsMobile } from '../hooks/use-mobile'
 import { isMenuTarget, isTypingTarget, MOD_KEY, pressedKey } from '../lib/keys'
+import { ESCAPE_KEY, PAN_KEY } from '../lib/actions/editorKeys'
 import { cn } from '../lib/utils'
 import { commentCursorStyle } from '../lib/commentCursor'
 import { gesture } from '../lib/gesture'
@@ -898,7 +899,7 @@ export function Stage({
       lastPressed = e.target instanceof Element ? e.target : null
     }
     function onDownCapture(e: KeyboardEvent) {
-      if (e.key !== ' ') {
+      if (e.key !== PAN_KEY) {
         byPointer = false
         return
       }
@@ -912,12 +913,12 @@ export function Stage({
       startPan(e)
     }
     function onDown(e: KeyboardEvent) {
-      if (e.key !== ' ' || isTyping(e)) return
+      if (e.key !== PAN_KEY || isTyping(e)) return
       if (!byPointer && (e.target as HTMLElement).closest(PRESSABLE)) return
       startPan(e)
     }
     function onUp(e: KeyboardEvent) {
-      if (e.key === ' ') useStore.getState().setPanMode(false)
+      if (e.key === PAN_KEY) useStore.getState().setPanMode(false)
     }
     const reset = () => useStore.getState().setPanMode(false)
     window.addEventListener('pointerdown', onPointerDownCapture, true)
@@ -957,12 +958,13 @@ export function Stage({
       if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey || e.repeat) return
       /* an open menu's typeahead keeps its letters, and its Esc only closes it */
       if (isMenuTarget(e.target)) return
-      if (e.key === 'Escape') {
+      if (e.key === ESCAPE_KEY) {
         if (isTypingTarget(e.target) && !e.target.closest('[data-comment-ui], [data-drawing-input]')) return
         if (useStore.getState().tool !== 'select') useStore.getState().setTool('select')
         return
       }
-      if (isTypingTarget(e.target)) return
+      /* a letter a handler before this one took (a command's chord) picks no tool */
+      if (isTypingTarget(e.target) || e.defaultPrevented) return
       const next = toolForKey(pressedKey(e))
       if (!next) return
       e.preventDefault()

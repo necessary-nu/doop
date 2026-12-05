@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { elementCopyClaim, frameCopyClaim } from '../shared/frameCopy.ts'
 import { finite } from '../shared/schemaFields.ts'
 
 /* The bodies of POST /api/canvases/:id/frames and PATCH /api/frames/:id, parsed by `validated`
@@ -26,8 +27,9 @@ const coerced = { hidden: z.unknown().optional(), locked: z.unknown().optional()
  *  gives it its default, as it always has. */
 const orDefault = <Field extends z.ZodType>(field: Field) => field.nullish().transform((value) => value ?? undefined)
 
-/** A new frame: `hidden`, `locked` and `z` let undo bring a deleted frame back as it was. A
- *  null `pageId` is still a 400, as it was. */
+/** A new frame: `hidden`, `locked` and `z` let undo bring a deleted frame back as it was,
+ *  `copiedFrom` names the frame it is made from, and `copiedElements` names stamped elements
+ *  copied or moved into it. A null `pageId` is still a 400, as it was. */
 export const frameCreateSchema = z.object({
   name: orDefault(fields.name),
   pageId: fields.pageId.optional(),
@@ -38,6 +40,8 @@ export const frameCreateSchema = z.object({
   html: orDefault(fields.html),
   z: orDefault(fields.z),
   rotation: orDefault(finite),
+  copiedFrom: orDefault(frameCopyClaim),
+  copiedElements: orDefault(elementCopyClaim),
   ...coerced,
 })
 
@@ -45,7 +49,7 @@ export const frameCreateSchema = z.object({
  *  but `rotation`, where it straightens. The rest of the body is kept as sent: `expectedUpdatedAt`
  *  is the route's. */
 export const framePatchSchema = z
-  .object({ ...fields, rotation: finite.nullable() })
+  .object({ ...fields, rotation: finite.nullable(), copiedElements: elementCopyClaim })
   .partial()
   .extend(coerced)
   .loose()

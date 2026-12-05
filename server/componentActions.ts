@@ -91,7 +91,7 @@ import { htmlLoaded } from './frameHtml.ts'
 import * as persist from './db/persist.ts'
 import { usageByComponent, usageOf, type ComponentUsage } from './componentUsage.ts'
 import { store } from './store.ts'
-import { composedHtml, sourceHtml } from './frameCompose.ts'
+import { canvasSourceHtml, composedHtml, sourceHtml } from './frameCompose.ts'
 import { mayPublishLibrary } from './workspaces.ts'
 import { DOOP_ATTR } from '../shared/doopAttrs.ts'
 import { bodySlots, placeInHead } from '../shared/htmlSlots.ts'
@@ -388,7 +388,7 @@ export function componentDetail(canvas: Canvas, def: ComponentDef) {
  *  Nothing the canvas supplies is in it, the token block included (a frame stored before
  *  lean storage still carries one): agents write `var(--name)` and never the block. */
 export function compactFrameHtml(frame: Frame): string {
-  return sourceHtml(frame.canvasId, compactDocument(frame.html, contextFor(frame.canvasId)))
+  return canvasSourceHtml(frame, compactDocument(frame.html, contextFor(frame.canvasId)))
 }
 
 export type FrameEdit =
@@ -407,14 +407,14 @@ export type FrameEdit =
  */
 export function editFrameHtml(frame: Frame, find: string, replace: string): FrameEdit {
   const compact = compactFrameHtml(frame)
-  const composed = composedHtml(frame.canvasId, frame.html)
+  const composed = composedHtml(frame, frame.html)
   const forms = new Set([compact, frame.html, composed])
   for (const form of forms) {
     const count = form.split(find).length - 1
     if (count > 1) return { problem: 'ambiguous', count }
     if (count === 0) continue
     const html = form.replace(find, () => replace)
-    const lost = form === composed && sourceHtml(frame.canvasId, html) === sourceHtml(frame.canvasId, form)
+    const lost = form === composed && sourceHtml(frame, html) === sourceHtml(frame, form)
     return lost && find !== replace ? { problem: 'supplied' } : { html }
   }
   /* not there as written: the text may hold `<` and `>` in an attribute value where the frame
@@ -425,7 +425,7 @@ export function editFrameHtml(frame: Frame, find: string, replace: string): Fram
     if (!found) continue
     if (found.count > 1) return { problem: 'ambiguous', count: found.count }
     const html = form.slice(0, found.start) + replace + form.slice(found.end)
-    const lost = form === composed && sourceHtml(frame.canvasId, html) === sourceHtml(frame.canvasId, form)
+    const lost = form === composed && sourceHtml(frame, html) === sourceHtml(frame, form)
     return lost && find !== replace ? { problem: 'supplied' } : { html }
   }
   return { problem: 'not_found' }

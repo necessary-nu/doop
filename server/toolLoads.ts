@@ -7,7 +7,7 @@ import { WriteRefusedError } from './writeRefusal.ts'
 
 /** The canvases a tool call names: `canvas_id`, and the canvases of
  *  `frame_id` / `frame_ids`. */
-function argsCanvases(args: unknown): string[] {
+export function argsCanvases(args: unknown): string[] {
   if (!args || typeof args !== 'object') return []
   const { canvas_id, frame_id, frame_ids } = args as Record<string, unknown>
   const ids = new Set<string>()
@@ -44,23 +44,38 @@ export async function withArgsCanvases<T>(
   }
 }
 
-/** Every tool registered on `server` from here on loads and holds its
- *  canvases. A tool with an input schema is called with (args, extra), one
- *  without with (extra) alone. */
+const registered = new WeakMap<McpServer, string[]>()
+
+/** Every tool registered on `server` from here on runs each call as an
+ *  operation of its own that loads and holds its canvases
+ *  (`withArgsCanvases`), and is named by `registeredTools`. A tool with an
+ *  input schema is called with (args, extra), one without with (extra) alone,
+ *  and its call is an operation all the same. */
 export function loadToolTargets(server: McpServer, canRead?: (canvasId: string) => boolean): void {
   type Register = typeof server.registerTool
   type Callback = Parameters<Register>[2]
   const register: Register = server.registerTool.bind(server)
-  server.registerTool = ((name: string, config: Parameters<Register>[1], callback: Callback) =>
-    register(name, config, (async (...params: unknown[]) => {
+  const names: string[] = []
+  registered.set(server, names)
+  server.registerTool = ((name: string, config: Parameters<Register>[1], callback: Callback) => {
+    const takesArgs = (config as { inputSchema?: unknown }).inputSchema !== undefined
+    const tool = register(name, config, (async (...params: unknown[]) => {
       const forward = () => (callback as (...forwarded: unknown[]) => unknown)(...params)
       try {
-        return await (params.length > 1 ? withArgsCanvases(params[0], forward, name, canRead) : forward())
+        return await withArgsCanvases(takesArgs ? params[0] : undefined, forward, name, canRead)
       } catch (error) {
         /* thrown out of the operation, which undid the write: the agent hears why */
         if (error instanceof WriteRefusedError)
           return { content: [{ type: 'text' as const, text: `Error: ${error.message}` }], isError: true }
         throw error
       }
-    }) as unknown as Callback)) as Register
+    }) as unknown as Callback)
+    names.push(name)
+    return tool
+  }) as Register
+}
+
+/** The names of the tools registered on `server` since `loadToolTargets`, in order. */
+export function registeredTools(server: McpServer): readonly string[] {
+  return registered.get(server) ?? []
 }

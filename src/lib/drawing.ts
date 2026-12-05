@@ -1,7 +1,9 @@
+import type { ElementCopyEntry } from '../../shared/frameCopy'
 import type { Frame } from '../../shared/types'
 import { api, errorMessage } from './api'
 import { recordCreate, recordFrameAround, recordUpdates, trackSave } from './history'
 import { framedShapesDocument, saveWrappedShells, shapesInside } from './canvasGroups'
+import { elementCopyClaimOf } from './layerEdits'
 import { currentPageCanvas } from './pages'
 import { useStore } from './store'
 import { bodyPlacementOrigin } from './frameBridge'
@@ -255,7 +257,7 @@ export function saveDrawing(drawing: Drawing, target: DrawingTarget, options?: {
       /* a frame dragged out around standalone shapes takes them in where
          they showed — the store as the queue reaches this save, so shapes
          drawn or moved meanwhile are judged then */
-      let wrapped: { shapes: Frame[]; scopes: Map<string, string> } | null = null
+      let wrapped: { shapes: Frame[]; scopes: Map<string, string>; movedEntries: ElementCopyEntry[] } | null = null
       let skipped: { frame: Frame; reason: string }[] = []
       let html = drawingDocument(placed, ink)
       if (drawing.tool === 'frame' && options?.wrap) {
@@ -266,21 +268,24 @@ export function saveDrawing(drawing: Drawing, target: DrawingTarget, options?: {
         const built = found.shapes.length ? framedShapesDocument(html, bounds, found.shapes) : null
         if (built) {
           html = built.html
-          wrapped = { shapes: found.shapes, scopes: built.scopes }
+          wrapped = { shapes: found.shapes, scopes: built.scopes, movedEntries: built.movedEntries }
         }
       }
+      const copiedElements = wrapped ? elementCopyClaimOf('move', wrapped.movedEntries) : undefined
       const frame: Frame = await api.createFrame(target.canvasId, {
         name: names[drawing.tool],
         pageId: target.pageId ?? undefined,
         ...bounds,
         html,
+        ...(copiedElements ? { copiedElements } : {}),
       })
       if (wrapped) {
         /* the transfer finishes on the server wherever the person went:
            the shells' deletes run either way, but only a canvas still open
            gets the guarded step, the local move and the notices */
+        const moves = wrapped.movedEntries.map((m) => ({ ...m, toFrameId: frame.id }))
         const entry =
-          useStore.getState().canvas?.id === target.canvasId ? recordFrameAround(frame, wrapped.shapes) : null
+          useStore.getState().canvas?.id === target.canvasId ? recordFrameAround(frame, wrapped.shapes, moves) : null
         if (entry) {
           const store = useStore.getState()
           store.upsertFrame(frame)
@@ -291,7 +296,7 @@ export function saveDrawing(drawing: Drawing, target: DrawingTarget, options?: {
         /* awaited inside the queue, not tracked beside it: the next
            queued drawing must read the frame after a kept shell's copy
            was stripped from it, not before */
-        await saveWrappedShells(frame, wrapped.shapes, wrapped.scopes, entry)
+        await saveWrappedShells(frame, wrapped.shapes, wrapped.scopes, entry, wrapped.movedEntries)
         return
       }
       if (useStore.getState().canvas?.id !== target.canvasId) return

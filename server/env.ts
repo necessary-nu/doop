@@ -1,6 +1,7 @@
 import { bool, cleanEnv, EnvMissingError, makeExactValidator, port, str } from 'envalid'
 import type { ReporterOptions } from 'envalid'
 import { createHash } from 'node:crypto'
+import path from 'node:path'
 import {
   DEFAULT_DEEPSEEK_MODEL,
   DEFAULT_GEMINI_MODEL,
@@ -48,6 +49,9 @@ const origin = makeExactValidator<string>((input) => {
   }
   return input.replace(/\/+$/, '')
 })
+
+/** A directory, relative to the working directory unless absolute; absolute once parsed. */
+const directory = makeExactValidator<string>((input) => path.resolve(input))
 
 /** Comma-separated values, trimmed, empties dropped. */
 const list = makeExactValidator<string[]>((input) =>
@@ -284,6 +288,21 @@ const schema = {
   DOOP_IMAGE_ROUTER_MODEL: str({ default: undefined }),
 
   /* ------------------------------------------------------ integrations */
+  /* where integration packages are mounted, one folder each (server/integrationLoader.ts);
+     a package's own settings are DOOP_INTEGRATION_<ID>__* (integrationConfig, below) */
+  DOOP_INTEGRATIONS_DIR: directory({ default: path.resolve('integrations') }),
+  /* how long Doop waits on a package's hook (server/integrationHooks.ts): its import and factory at
+     boot, which refuse the package past it, its `loadPages`, which a load goes on without, and its
+     room data (`initData`), which the room opens without */
+  DOOP_INTEGRATIONS_HOOK_MS: positiveInt({ default: 5000 }),
+  /* how long an automation step an integration runs (`runAutomationAction`) may take before its run
+     fails: longer than the hook bound, since a step calls an outside service (a ticket filed, a message
+     sent), and bounded so a step that never answers cannot hold one of the scheduler's few workers */
+  DOOP_INTEGRATIONS_ACTION_MS: positiveInt({ default: 60_000 }),
+  /* how long one call of an integration's MCP tool may take, over MCP and in a Doop Agent run
+     (server/integrationTools.ts): past it the call is answered as failed, what it wrote is undone
+     and its signal aborted */
+  DOOP_INTEGRATIONS_TOOL_MS: positiveInt({ default: 60_000 }),
   META_APP_ID: str({ default: undefined }),
   META_APP_SECRET: str({ default: undefined }),
   LINEAR_CLIENT_ID: str({ default: undefined }),
@@ -433,6 +452,20 @@ export let env: Env = parse()
 export function windowsBrowserDirectories(): string[] {
   return [process.env.PROGRAMFILES, process.env['PROGRAMFILES(X86)'], process.env.LOCALAPPDATA].filter(
     (dir): dir is string => !!dir,
+  )
+}
+
+/** The settings of the integration package `id`: each `DOOP_INTEGRATION_<ID>__<NAME>` variable
+ *  (the id upper-cased, its dashes as underscores, then two underscores) under `<NAME>`, blank ones
+ *  left out. They are not declared here, since packages name their own. An id has no two dashes in
+ *  a row, so no other id's prefix begins with this one's: `foo` reads `DOOP_INTEGRATION_FOO__…`,
+ *  never `foo-bar`'s `DOOP_INTEGRATION_FOO_BAR__…`. */
+export function integrationConfig(id: string): Record<string, string> {
+  const prefix = `DOOP_INTEGRATION_${id.toUpperCase().replaceAll('-', '_')}__`
+  return Object.fromEntries(
+    Object.entries(presentVars(process.env)).flatMap(([key, value]) =>
+      key.startsWith(prefix) && key.length > prefix.length ? [[key.slice(prefix.length), value]] : [],
+    ),
   )
 }
 

@@ -517,9 +517,7 @@ export async function runStorybookImport(input: StorybookImportInput): Promise<S
           if (fidelity !== undefined) {
             result.fidelity = fidelity
             if (fidelity < FIDELITY_WARNING)
-              result.notes.push(
-                `draws ${Math.round(fidelity * 100)}% like its story: compare get_component_preview with the story`,
-              )
+              result.notes.push(`draws ${Math.round(fidelity * 100)}% like its story: compare a preview with the story`)
           }
         }
       }

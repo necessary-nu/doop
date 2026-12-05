@@ -42,6 +42,7 @@ vi.mock('../server/distill.ts', () => ({ onDecision: () => {} }))
 
 const actions = await import('../server/actions.ts')
 const { store } = await import('../server/store.ts')
+const { detached } = await import('../server/journal.ts')
 
 const frame = (id: string, html: string): Frame => ({
   id,
@@ -171,7 +172,8 @@ describe('backfillElementIds', () => {
   it('leaves a thread moved while the frame write was out where it was moved to', async () => {
     mocks.duringFrameWrite = async () => {
       mocks.duringFrameWrite = undefined
-      await actions.moveComment('k1', { pageId: 'p1', x: 40, y: 50 }, 'bob')
+      /* a person's request of its own, never part of the backfill's operation the write is out in */
+      await detached(() => actions.moveComment('k1', { pageId: 'p1', x: 40, y: 50 }, 'bob'))
       writes.push('moved')
     }
     const counts = await actions.backfillElementIds(
@@ -209,7 +211,7 @@ describe('stamping an element for a new comment', () => {
     expect(store.getFrame('f1')!.html).toContain(`data-doop-id="${c.elementId}"`)
   })
 
-  it('pins the comment to the frame at its point when the stamped frame cannot be written', async () => {
+  it('pins the comment to the frame at its point when the stamped frame cannot be stored', async () => {
     mocks.frameFails = true
     const error = vi.spyOn(console, 'error').mockImplementation(() => {})
     const c = (await actions.addElementComment(
@@ -220,7 +222,9 @@ describe('stamping an element for a new comment', () => {
     expect(c).toMatchObject({ frameId: 'f1', x: 12, y: 34 })
     expect(c.elementId).toBeUndefined()
     expect(writes).toEqual([`comment:${c.id}`])
-    expect(broadcast).not.toHaveBeenCalledWith('c1', expect.objectContaining({ type: 'frame:updated' }))
+    /* the room was shown the stamp as it was made (it stays in memory, for a later save to store);
+       the comment names no id it carries */
+    expect(broadcast).toHaveBeenCalledWith('c1', expect.objectContaining({ type: 'frame:updated' }))
     expect(error).toHaveBeenCalled()
     error.mockRestore()
   })
@@ -255,18 +259,36 @@ describe('stamping an element for a new comment', () => {
     error.mockRestore()
   })
 
-  it('neither shows nor writes back a frame deleted while its stamp was being written', async () => {
+  it('never shows again or writes back a frame deleted while its stamp was being written', async () => {
     mocks.duringFrameWrite = async () => {
       mocks.duringFrameWrite = undefined
       actions.deleteFrame('f1', { name: 'carol', kind: 'user', color: '#000' })
     }
     const c = await actions.addElementComment('f1', { selector: 'body > p:nth-of-type(1)', text: 'Bigger' }, 'bob')
     expect(c).toBeUndefined()
+    /* the stamp was shown as it was made, before the delete: nothing puts the frame back after it */
     const sent = broadcast.mock.calls.map(([, msg]) => (msg as { type: string }).type)
-    expect(sent).toContain('frame:deleted')
-    expect(sent).not.toContain('frame:updated')
+    expect(sent.filter((type) => type.startsWith('frame:'))).toEqual(['frame:updated', 'frame:deleted'])
     expect(sent).not.toContain('comment')
     /* the stamp's write landed after the delete: the row goes again */
     expect(writes).toEqual(['delete:f1', 'frame:f1', 'delete:f1'])
+  })
+})
+
+describe('a selector longer than MAX_ELEMENT_SELECTOR_CHARS', () => {
+  /* the section's paragraph, padded past the cap: cut to the cap, it names the section */
+  const padded = `body > section${' '.repeat(actions.MAX_ELEMENT_SELECTOR_CHARS)}> p`
+
+  it('finds nothing among several, and stamps nothing for it', async () => {
+    const stamped = await actions.stampElementIds('f2', [padded], 'alice')
+    expect(stamped?.stamps).toEqual([{ lost: true }])
+    expect(store.getFrame('f2')!.html).toBe('<section><p>Deep</p></section>')
+    expect(writes).toEqual([])
+  })
+
+  it('is refused for one element, never cut to a path that names another', async () => {
+    expect(await actions.ensureElementId('f2', padded, 'alice')).toBeUndefined()
+    expect(store.getFrame('f2')!.html).toBe('<section><p>Deep</p></section>')
+    expect(writes).toEqual([])
   })
 })

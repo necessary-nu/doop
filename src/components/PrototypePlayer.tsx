@@ -1134,7 +1134,7 @@ function ProtoScreen({
   const ready = useStore((s) => !frameId || frameHtmlReady(s, frameId))
   useEffect(() => (frameId ? showFrames([frameId]) : undefined), [frameId])
   /* the store holds the frame's source: the canvas's styles are composed in here */
-  const { html } = useComposedFrame(frame?.html ?? '')
+  const { html } = useComposedFrame(frame?.html ?? '', frameId ?? '')
   useEffect(() => {
     /* every answer counts (see `rendered`), so this one is heard as a message, not awaited */
     if (booted && ready) postToFrame(iframeRef.current?.contentWindow, { type: 'doop:html', html, reqId: 'proto' })

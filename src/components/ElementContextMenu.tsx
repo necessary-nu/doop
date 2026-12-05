@@ -15,7 +15,7 @@ import {
   setLayerLocked,
   standaloneSelector,
 } from '../lib/layerEdits'
-import { elementExportTarget, elementHtml, isElementHidden, isElementLocked } from '../lib/layers'
+import { elementExportTarget, elementHtml, elementIdAt, isElementHidden, isElementLocked } from '../lib/layers'
 import { MOD_KEY } from '../lib/keys'
 import { canEditOpenCanvas, pickedSelectors, useStore } from '../lib/store'
 import { useT } from '../lib/i18n'
@@ -33,6 +33,7 @@ import { ActionHint, ActionMenuItem, MoveToPageMenu } from './ActionMenuItem'
 import { MenuHint } from './ui/menu'
 import { FrameExportModal } from './FrameExportModal'
 import { trackPngCopy } from '../lib/exportEvents'
+import { fillsSlot, IntegrationMenuItems } from './IntegrationSlots'
 
 /** What the live document said about a right-clicked element; a Layers row
  *  has none, its selector comes from the saved HTML itself. */
@@ -42,12 +43,12 @@ export interface LiveHit {
 }
 
 /** Shared by a layer row and the element under a canvas right-click. */
-type ElementMenuProps = { frame: Frame; selector: string | null; hit?: LiveHit }
+type ElementContextMenuProps = { frame: Frame; selector: string | null; hit?: LiveHit }
 
 /** The items also ask for the export dialog, which outlives the menu. */
-type ElementItemsProps = ElementMenuProps & { onExport: (target: ElementTarget) => void }
+type ElementItemsProps = ElementContextMenuProps & { onExport: (target: ElementTarget) => void }
 
-export function ElementContextMenu({ frame, selector, hit }: ElementMenuProps) {
+export function ElementContextMenu({ frame, selector, hit }: ElementContextMenuProps) {
   const [exporting, setExporting] = useState<ElementTarget | null>(null)
   return (
     <>
@@ -274,6 +275,18 @@ function ElementMenuItems({ frame, selector, hit, onExport }: ElementItemsProps)
             {t('stage.exportEllipsis')}
           </ContextMenuItem>
         </>
+      )}
+      {fillsSlot('elementMenu') && (
+        <IntegrationMenuItems
+          slot="elementMenu"
+          props={
+            /* an element a script made is not in the saved HTML: a package can neither find it there by
+               the runtime's path nor key anything to the id it wears in the live document alone */
+            selector && exists
+              ? { frame, selector, elementId: hit?.elementId || elementIdAt(frame.html, selector) || undefined }
+              : { frame, selector: null }
+          }
+        />
       )}
       {selector && exists && !readOnly && (
         <>

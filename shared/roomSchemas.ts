@@ -30,6 +30,8 @@ const join = z.object({
   kind: z.enum(['user', 'agent']),
   pagesOnDemand: z.boolean().optional(),
   composesFrames: z.boolean().optional(),
+  /* bounded ids: the server keeps only the ones naming integrations it composes with */
+  composesIntegrations: z.array(z.string().max(64)).max(100).optional(),
   pageId: z.string().optional(),
   frameId: z.string().optional(),
 })

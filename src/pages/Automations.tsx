@@ -3,7 +3,8 @@ import type { CanvasMeta } from '../../shared/types'
 import { AGENT_ROLES, roleById } from '../../shared/agents'
 import {
   AUTOMATION_EXAMPLES,
-  incompleteReason,
+  isAgentStep,
+  isPullStep,
   type Automation,
   type AutomationExample,
   type Step,
@@ -21,6 +22,7 @@ import {
   exampleBlurb,
   exampleName,
   formatRunTime,
+  incompleteText,
   scheduleText,
 } from '../components/AutomateShell'
 import { FrameThumb } from '../components/FramePreview'
@@ -212,16 +214,16 @@ export function Automations() {
                       onKeyDown={(e) => e.stopPropagation()}
                     />
                     <div className="flex min-w-0 items-center gap-2.5">
-                      {first?.type === 'pull' ? (
+                      {!first ? (
+                        <ClockTile size={24} />
+                      ) : isPullStep(first) ? (
                         <MetaTile size={24} className="border border-line bg-surface" />
-                      ) : first?.type === 'slack' || first?.type === 'linear' ? (
-                        <PullMark provider={first.type} size={24} />
-                      ) : first?.type === 'agent' ? (
+                      ) : isAgentStep(first) ? (
                         <span className="grid size-6 flex-none place-items-center rounded-row border border-line bg-surface">
                           <RoleMark role={roleById(first.roles[0], AGENT_ROLES)} size={14} />
                         </span>
                       ) : (
-                        <ClockTile size={24} />
+                        <PullMark provider={first.type} size={24} />
                       )}
                       <span className="min-w-0 truncate text-copy text-ink-soft">
                         <Pressable
@@ -235,7 +237,7 @@ export function Automations() {
                         >
                           {a.name}
                         </Pressable>
-                        {first?.type === 'agent' && first.roles.length === 1 && <> · @{first.roles[0]}</>} ·{' '}
+                        {first && isAgentStep(first) && first.roles.length === 1 && <> · @{first.roles[0]}</>} ·{' '}
                         {everyLine(t, a)}
                       </span>
                     </div>
@@ -287,7 +289,7 @@ export function Automations() {
                         ? formatRunTime(a.nextRunAt)
                         : !a.enabled
                           ? t('automations.paused')
-                          : a.trigger.type === 'approval' && !incompleteReason(a.steps, a.trigger)
+                          : a.trigger.type === 'approval' && !incompleteText(t, a.steps, a.trigger)
                             ? t('automations.onApproval')
                             : t('automations.finishSetup')}
                     </span>

@@ -12,8 +12,11 @@ const mocks = vi.hoisted(() => ({
 vi.mock('../server/screenshot.ts', () => ({ renderFrame: mocks.renderFrame }))
 /* what a render is supplied by its canvas is read off the store; here every frame names one token */
 vi.mock('../server/frameCompose.ts', () => ({
-  stampRender: (stamp: RenderStamp, source: Frame) =>
-    stampDependencies(source.canvasId, stamp, [tokenDependency('--ink')]),
+  stampRender: (stamp: RenderStamp, source: Frame) => {
+    /* a frame whose integration data did not arrive in time (store.lacksPageData) */
+    if (source.id.startsWith('without-data')) stamp.incomplete = true
+    return stampDependencies(source.canvasId, stamp, [tokenDependency('--ink')])
+  },
 }))
 vi.mock('../server/storage.ts', () => ({
   putObject: mocks.putObject,
@@ -56,6 +59,28 @@ beforeEach(() => {
 })
 
 describe('thumbs', () => {
+  it('serves a render made without an integration’s data but never keeps it', async () => {
+    mocks.renderFrame.mockResolvedValue(Buffer.from('partial'))
+    const partial = frame('without-data')
+    expect(await thumbs.create(partial)).toEqual(Buffer.from('partial'))
+    expect(mocks.putObject).not.toHaveBeenCalled()
+    expect(thumbs.stampOf(partial)).toBeUndefined()
+  })
+
+  it('shares the in-flight render and its live stamp across concurrent createWithStamp callers', async () => {
+    const resolvers = deferredRenders()
+    const partial = frame('without-data-concurrent')
+    const first = thumbs.createWithStamp(partial)
+    const second = thumbs.createWithStamp(partial)
+    expect(second.buf).toBe(first.buf)
+    expect(second.stamp).toBe(first.stamp)
+    await tick()
+    resolvers[0]!(Buffer.from('partial'))
+    expect(await Promise.all([first.buf, second.buf])).toEqual([Buffer.from('partial'), Buffer.from('partial')])
+    expect(second.stamp.incomplete).toBe(true)
+    expect(second.stamp.dependencies).toEqual([tokenDependency('--ink')])
+  })
+
   it('bounds concurrent renders globally — breadth across frames cannot fan out unbounded', async () => {
     const resolvers = deferredRenders()
     const all = Array.from({ length: 10 }, (_, i) => thumbs.create(frame(`cap-${i}`)))

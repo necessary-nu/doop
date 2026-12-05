@@ -78,3 +78,33 @@ it('never files a screenshot under an edit that landed while it rendered', async
   expect(await getImage(frame, request('ip-b'))).toEqual({ status: 'ok', buf: Buffer.from('fresh') })
   expect(mocks.renderFrame).toHaveBeenCalledTimes(2)
 })
+
+it('does not cache an incomplete screenshot when an integration fails to load its page data', async () => {
+  const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+  let failLoad = true
+  let loads = 0
+  store.keepPageDataThrough(() => [
+    {
+      id: 'l10n',
+      async loadPages() {
+        loads++
+        if (failLoad) throw new Error('db hiccup')
+      },
+    },
+  ])
+  try {
+    mocks.renderFrame.mockResolvedValueOnce(Buffer.from('without-translation'))
+    mocks.renderFrame.mockResolvedValueOnce(Buffer.from('with-translation'))
+    const result = await screenshot()
+    expect(result.isError).toBeFalsy()
+    /* package recovers before /i loads the image: must retry loadPages and re-render */
+    failLoad = false
+    const loadsAfterShot = loads
+    expect(await getImage(frame, request('ip-c'))).toEqual({ status: 'ok', buf: Buffer.from('with-translation') })
+    expect(loads).toBeGreaterThan(loadsAfterShot)
+    expect(mocks.renderFrame).toHaveBeenCalledTimes(2)
+  } finally {
+    store.keepPageDataThrough(() => [])
+    error.mockRestore()
+  }
+})

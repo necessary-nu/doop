@@ -1,7 +1,15 @@
 import { Fragment, type ReactNode } from 'react'
 import { useT } from '../lib/i18n'
 import { chordHint, firstChord } from '../lib/actions/chords'
-import { ACTIONS, MENUS, isEnabled, runAction, type CanvasAction, type MenuId } from '../lib/actions/registry'
+import {
+  actionLabel,
+  canvasActions,
+  MENUS,
+  isEnabled,
+  runAction,
+  type CanvasAction,
+  type MenuId,
+} from '../lib/actions/registry'
 import {
   DropdownMenu,
   DropdownMenuCheckboxItem,
@@ -21,7 +29,7 @@ import { FolderIcon, SearchIcon } from './ui/icons'
    checked is current. */
 function MenuRows({ menu }: { menu: MenuId }) {
   const t = useT()
-  const actions = ACTIONS.filter((a) => a.menu === menu && (!a.hideWhenDisabled || isEnabled(a)))
+  const actions = canvasActions().filter((a) => a.menu === menu && (!a.hideWhenDisabled || isEnabled(a)))
   const sections = [...new Set(actions.map((a) => a.section))]
   return sections.map((section, i) => (
     <Fragment key={section}>
@@ -29,7 +37,7 @@ function MenuRows({ menu }: { menu: MenuId }) {
       {actions
         .filter((a) => a.section === section)
         .map((action) => (
-          <ActionRow key={action.id} action={action} label={t(action.label)} />
+          <ActionRow key={action.id} action={action} label={actionLabel(action, t)} />
         ))}
     </Fragment>
   ))
@@ -63,7 +71,7 @@ function ActionRow({ action, label, icon }: { action: CanvasAction; label: strin
  */
 export function MainMenu({ trigger }: { trigger: ReactNode }) {
   const t = useT()
-  const general = (id: string) => ACTIONS.find((a) => a.id === id)!
+  const general = (id: string) => canvasActions().find((a) => a.id === id)!
   return (
     <DropdownMenu modal={false}>
       <DropdownMenuTrigger asChild>{trigger}</DropdownMenuTrigger>

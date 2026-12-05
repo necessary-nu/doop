@@ -1,4 +1,5 @@
 import express from 'express'
+import * as actions from './actions.ts'
 import { store } from './store.ts'
 import { getUserName } from './auth.ts'
 import { linkSharingAllowed } from './workspaces.ts'
@@ -73,7 +74,7 @@ communityRouter.post('/:id/copy', async (req, res) => {
   if (!source || source.publishedAt === undefined || !linkSharingAllowed(source.workspaceId))
     return res.status(404).json({ error: 'not in the gallery' })
   try {
-    const copy = await store.duplicateCanvas(source.id, req.user!.id, req.user!.name, {
+    const copy = await actions.duplicateCanvas(source.id, req.user!.id, req.user!.name, 'community', {
       name: source.name,
       dropDemo: true,
     })

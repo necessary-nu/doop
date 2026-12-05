@@ -14,9 +14,10 @@
    presenting, never a key another handler owns). Shells older than this
    (no `__DOOP_APP_MENU__`) keep their fixed View menu (viewMenu.ts). */
 
-import { firstChord, matchesChord, type Chord } from './actions/chords'
+import { chordCode, firstChord, matchesChord, type Chord } from './actions/chords'
 import {
-  ACTIONS,
+  actionLabel,
+  canvasActions,
   MENUS,
   isEnabled,
   onActionHostChange,
@@ -25,6 +26,7 @@ import {
   type CanvasAction,
   type MenuId,
 } from './actions/registry'
+import { onIntegrationsChange } from '../integrations'
 import { onLocaleChange, t } from './i18n'
 import { isTypingTarget } from './keys'
 import { useStore } from './store'
@@ -54,49 +56,10 @@ const SHELL_OWNED = new Set(['undo', 'redo'])
    its submenus */
 const HELP_LEAD = ['palette']
 
-const PUNCTUATION: Record<string, string> = {
-  '[': 'BracketLeft',
-  ']': 'BracketRight',
-  ',': 'Comma',
-  '.': 'Period',
-  '/': 'Slash',
-  '\\': 'Backslash',
-  "'": 'Quote',
-  '=': 'Equal',
-  '-': 'Minus',
-  ';': 'Semicolon',
-  '`': 'Backquote',
-}
-const NAMED = new Set([
-  'Enter',
-  'Backspace',
-  'Delete',
-  'Escape',
-  'Tab',
-  'Home',
-  'End',
-  'PageUp',
-  'PageDown',
-  'ArrowUp',
-  'ArrowDown',
-  'ArrowLeft',
-  'ArrowRight',
-])
-
-/* the physical key, as `KeyboardEvent.code` names it, which the shell's
-   accelerator parser reads; null for a key it has no name for */
-function keyCode(chord: Chord): string | null {
-  if (chord.code) return chord.code
-  const key = chord.key ?? ''
-  if (/^[a-z]$/i.test(key)) return `Key${key.toUpperCase()}`
-  if (/^\d$/.test(key)) return `Digit${key}`
-  return PUNCTUATION[key] ?? (NAMED.has(key) ? key : null)
-}
-
 /** The chord as a macOS key equivalent: ⌃⌥⇧⌘ in the system's order, then
  *  the physical key. */
 export function nativeAccelerator(chord: Chord): string | null {
-  const code = keyCode(chord)
+  const code = chordCode(chord)
   if (!code) return null
   const modifiers = [chord.ctrl && 'Ctrl', chord.alt && 'Alt', chord.shift && 'Shift', chord.mod && 'Cmd']
   return [...modifiers.filter(Boolean), code].join('+')
@@ -106,7 +69,7 @@ function item(action: CanvasAction): NativeMenuItem {
   const chord = firstChord(action.keys, true)
   return {
     id: action.id,
-    label: t(action.label),
+    label: actionLabel(action, t),
     accelerator: chord && nativeAccelerator(chord),
     checkable: !!action.checked,
   }
@@ -124,8 +87,13 @@ function rows(actions: readonly CanvasAction[]): (NativeMenuItem | null)[] {
 /** Every menu the page puts in the bar, in the registry's order. */
 export function nativeMenus(): NativeMenu[] {
   return MENUS.map((menu) => {
-    const own = ACTIONS.filter((a) => a.menu === menu.id && !SHELL_OWNED.has(a.id))
-    const lead = menu.id === 'help' ? ACTIONS.filter((a) => HELP_LEAD.includes(a.id)).map(item) : []
+    const own = canvasActions().filter((a) => a.menu === menu.id && !SHELL_OWNED.has(a.id))
+    const lead =
+      menu.id === 'help'
+        ? canvasActions()
+            .filter((a) => HELP_LEAD.includes(a.id))
+            .map(item)
+        : []
     return { id: menu.id, label: t(menu.label), items: lead.length ? [...lead, null, ...rows(own)] : rows(own) }
   })
 }
@@ -133,10 +101,12 @@ export function nativeMenus(): NativeMenu[] {
 /** What each item in the bar shows now. */
 export function nativeStates(): NativeItemState[] {
   const inBar = (a: CanvasAction) => !SHELL_OWNED.has(a.id) && (a.menu !== 'general' || HELP_LEAD.includes(a.id))
-  return ACTIONS.filter(inBar).map((a) => {
-    const enabled = isEnabled(a)
-    return [a.id, enabled, a.checked ? enabled && a.checked() : null]
-  })
+  return canvasActions()
+    .filter(inBar)
+    .map((a) => {
+      const enabled = Boolean(isEnabled(a))
+      return [a.id, enabled, a.checked ? enabled && Boolean(a.checked()) : null]
+    })
 }
 
 /* The shell's `key` flag reads the event AppKit is handling when the pick is
@@ -171,7 +141,7 @@ function echoesHeardKey(action: CanvasAction): boolean {
  *  keyboard's rules; a field in a frame counts as typing, since the page
  *  never saw that key. */
 export function runNativeItem(id: string, key: boolean) {
-  const action = ACTIONS.find((a) => a.id === id)
+  const action = canvasActions().find((a) => a.id === id)
   if (!action) return
   const focused = document.activeElement
   const byKey = echoesHeardKey(action) || key
@@ -222,10 +192,21 @@ function scheduleSync() {
   syncTimer ??= setTimeout(syncAppMenu, SYNC_DELAY_MS)
 }
 
+/* a rebuild asked for and not yet sent: packages register one after another as the page starts,
+   and the bar is sent again once, after them */
+let rebuildDue = false
+
 function buildAppMenu() {
+  rebuildDue = false
   shown.clear()
   invoke('app_menu_set', { menus: nativeMenus() })
   syncAppMenu()
+}
+
+function scheduleBuild() {
+  if (rebuildDue) return
+  rebuildDue = true
+  queueMicrotask(() => rebuildDue && buildAppMenu())
 }
 
 /** Hand the menu bar to the page; once, from the shell's start-up. */
@@ -233,6 +214,9 @@ export function initAppMenu() {
   if (!hasAppMenu()) return
   buildAppMenu()
   onLocaleChange(buildAppMenu)
+  /* the shell starts before the packages' clients have loaded (src/main.tsx), and their commands
+     join the bar once they register */
+  onIntegrationsChange(scheduleBuild)
   onActionHostChange(scheduleSync)
   useStore.subscribe(scheduleSync)
   /* what Paste can take changes outside the store */

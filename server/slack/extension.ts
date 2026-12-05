@@ -1,19 +1,25 @@
 import express from 'express'
 import type { ServerExtension } from '../extensions.ts'
-import { agentEnabled, finishInstall, getInstallation, startInstall } from './oauth.ts'
+import { agentEnabled, dropOAuthStates, finishInstall, getInstallation, startInstall } from './oauth.ts'
 import { disconnectAgent, startSlackWorker } from './jobs.ts'
+import { slackInstallations } from './schema.ts'
 import { slackWebhookRouter } from './webhook.ts'
 import { SlackError } from './client.ts'
-import { postAutomationMessage } from './automation.ts'
+import { postAutomationMessage, slackAutomationStep } from './automation.ts'
 
 export const slackExtension: ServerExtension = {
   id: 'slack',
-  runAutomationAction: (step, ctx) => {
-    if (step.type !== 'slack') throw new Error('Expected a Slack step')
-    return postAutomationMessage(step, ctx.ownerId, ctx.context)
-  },
+  automationStep: slackAutomationStep,
+  runAutomationAction: (step, ctx) => postAutomationMessage(step, ctx.ownerId, ctx.context),
   webhookRouter: slackWebhookRouter,
   startWorker: startSlackWorker,
+  onUserDeleted: async (userId) => {
+    await disconnectAgent(userId)
+    await dropOAuthStates(userId)
+  },
+  sealedColumns: [
+    { table: slackInstallations, key: slackInstallations.teamId, columns: [slackInstallations.botToken] },
+  ],
   connectionStatus: async (userId) => {
     const installation = await getInstallation(userId)
     return {

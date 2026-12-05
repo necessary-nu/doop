@@ -1,5 +1,6 @@
 import type { Actor } from '../shared/types.ts'
 import { FrameHtmlNotLoadedError, htmlLoaded } from './frameHtml.ts'
+import { untraced } from './frameWriteTrace.ts'
 import { store } from './store.ts'
 import { detached } from './journal.ts'
 import { runOperation, WorkBudgetError } from './workBudget.ts'
@@ -233,10 +234,11 @@ export function enqueue(
 function schedule() {
   if (scheduled || !ring.length) return
   scheduled = true
-  /* detached: a tick is scheduled from inside whatever asked for work, and must never
-     join that request's write boundary (server/journal.ts). A tick never rejects: a frame's
-     failure is said and skipped (`guarded`), and anything past that is said here */
-  setImmediate(() => detached(tick))
+  /* detached & untraced: a tick is scheduled from inside whatever asked for work, and must never
+     join that request's write boundary (server/journal.ts) or frame-write trace
+     (server/frameWriteTrace.ts). A tick never rejects: a frame's failure is said and skipped
+     (`guarded`), and anything past that is said here */
+  setImmediate(() => detached(() => untraced(tick)))
 }
 
 /** One tick: the next canvas that can work starts a turn, one frame. A canvas whose turn is
@@ -471,16 +473,24 @@ export function whenCanvasIdle(canvasId: string): Promise<DrainReports> {
   return new Promise((resolve) => job.waiters.push(resolve))
 }
 
-/** Like whenCanvasIdle, but gives up after `ms`: false when work is still pending then. */
-function settled(canvasIds: string[], ms: number): Promise<boolean> {
+/** Like whenCanvasIdle, but gives up after `ms` or when `signal` aborts: false when work is still pending then. */
+function settled(canvasIds: string[], ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false)
   const busy = canvasIds.filter((id) => jobs.has(id))
   if (!busy.length) return Promise.resolve(true)
   return new Promise((resolve) => {
-    const timer = setTimeout(() => resolve(false), ms)
-    void Promise.all(busy.map(whenCanvasIdle)).then(() => {
+    let done = false
+    const finishWait = (ok: boolean) => {
+      if (done) return
+      done = true
       clearTimeout(timer)
-      resolve(true)
-    })
+      signal?.removeEventListener('abort', onAbort)
+      resolve(ok)
+    }
+    const onAbort = () => finishWait(false)
+    const timer = setTimeout(() => finishWait(false), ms)
+    signal?.addEventListener('abort', onAbort, { once: true })
+    void Promise.all(busy.map(whenCanvasIdle)).then(() => finishWait(true))
   })
 }
 
@@ -500,8 +510,14 @@ const SETTLING_TOOLS: ReadonlySet<string> = new Set([
   'api frame.read',
 ])
 
-export function settleForRead(tool: string, canvasIds: string[]): Promise<boolean> {
-  return SETTLING_TOOLS.has(tool) ? settled(canvasIds, READ_SETTLE_MS) : Promise.resolve(true)
+export function settleForRead(tool: string, canvasIds: readonly string[]): Promise<boolean> {
+  return SETTLING_TOOLS.has(tool) ? settleCanvasesForRead(canvasIds) : Promise.resolve(true)
+}
+
+/** Wait a moment, as those tools do, for queued work on these canvases: for a tool Doop cannot tell reads, an
+ *  integration's (server/integrationTools.ts). Stops waiting immediately if `signal` aborts. */
+export function settleCanvasesForRead(canvasIds: readonly string[], signal?: AbortSignal): Promise<boolean> {
+  return settled([...canvasIds], READ_SETTLE_MS, signal)
 }
 
 /** Resolves when no canvas has work pending. Tests await this where they used to read a

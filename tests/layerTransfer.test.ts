@@ -378,7 +378,7 @@ describe('transferLayer', () => {
     /* edited in place, and a same-shaped sibling added: still there by its id */
     conflict(page('<div><p>A</p><p data-doop-id="ab12cd">Bee</p><p>C</p></div>'))
     expect(transferLayer(source, P_B, dest, { selector: SECTION, place: 'inside' })).toBe(true)
-    for (let i = 0; i < 6; i++) await Promise.resolve()
+    for (let i = 0; i < 10; i++) await Promise.resolve()
     expect(html('f2')).toBe(dest.html)
     updateFrame.mockClear()
     holdCanvas(source, dest)

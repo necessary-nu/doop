@@ -60,6 +60,7 @@ vi.mock('../server/storybook/sources.ts', () => {
       Object.assign(sources.get(id)!, update, result ? { lastResult: result } : {})
     },
     deleteSource: async () => true,
+    dropSources: async () => {},
   }
 })
 
@@ -175,6 +176,8 @@ describe('importing a Storybook from captures', () => {
     expect(imported.isError).toBe(false)
     expect(imported.data.state).toBe('done')
     expect(imported.data.summary).toContain('1 created')
+    expect(imported.text).toContain('Preview a few beside their story')
+    expect(imported.text).not.toContain('get_component_preview')
     const [result] = imported.data.result.components
     expect(result).toMatchObject({ title: 'UI/Button', outcome: 'created' })
 

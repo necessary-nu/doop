@@ -1,0 +1,7 @@
+{
+  "id": "throwing-factory",
+  "name": "Throwing factory",
+  "version": "1.0.0",
+  "apiVersion": "0.17.0",
+  "server": "server.js"
+}

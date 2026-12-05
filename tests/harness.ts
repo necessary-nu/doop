@@ -17,6 +17,9 @@ import { withDefaultHeaders } from '../server/defaultHeaders.ts'
 
 const ROOT = process.cwd() // vitest runs from the repo root
 
+/** how much of a server's output `Server.output` keeps */
+const OUTPUT_KEPT = 256 * 1024
+
 /** the last process started on each data directory, so a reboot can wait for it */
 const exits = new Map<string, Promise<void>>()
 
@@ -38,9 +41,14 @@ export interface Server {
   startupUrl: string
   /** PGlite lives here; pass it back to startServer to reboot the same database */
   dataDir: string
+  /** what the server has written to stdout and stderr so far, its last OUTPUT_KEPT characters */
+  output(): string
   /** Stops the server the way SIGTERM does (its debounced writes flushed) and resolves once the
    *  process is gone and, unless `keepData`, its data directory removed. */
   stop(opts?: { keepData?: boolean }): Promise<void>
+  /** Kills the server as a crash would (SIGKILL: nothing it has waiting is written) and resolves
+   *  once the process is gone, its data directory kept for a reboot on it. */
+  crash(): Promise<void>
   /** Resolves once the writes the server's persistence has waiting have landed (a frame row on
    *  its debounce, a version, a component, a canvas row; persist.settleWrites): what a test
    *  awaits before it stops the server to read or reboot its database, instead of sleeping past
@@ -148,8 +156,14 @@ export async function boot(
         ...env,
       },
       /* the IPC channel is how stop() asks for a graceful shutdown (server/index.ts) */
-      stdio: ['ignore', 'pipe', 'ignore', 'ipc'],
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     })
+    let output = ''
+    const keep = (chunk: Buffer) => {
+      output = (output + chunk.toString()).slice(-OUTPUT_KEPT)
+    }
+    proc.stdout?.on('data', keep)
+    proc.stderr?.on('data', keep)
     const stopped = new Promise<void>((resolve) => proc.once('exit', () => resolve()))
     exits.set(dataDir, stopped)
     const startupUrl = await waitForBind(proc, port)
@@ -174,9 +188,14 @@ export async function boot(
       port,
       startupUrl,
       dataDir,
+      output: () => output,
       async stop({ keepData }: { keepData?: boolean } = {}) {
         await stopProcess(proc, stopped)
         if (!keepData) removeDataDir(dataDir)
+      },
+      async crash() {
+        if (proc.exitCode === null && proc.signalCode === null) proc.kill('SIGKILL')
+        await stopped
       },
       async settleWrites() {
         /* under the 30 s test timeout, so a write that never lands fails here, by name */

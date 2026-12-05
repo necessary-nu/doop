@@ -384,13 +384,21 @@ final class CanvasModel: ObservableObject {
         let right = pageFrames.map { $0.x + $0.width }.max() ?? -80
         var body: [String: Any] = ["name": source.name + " copy", "html": source.html,
                                    "x": right + 80, "y": selected?.y ?? 0,
-                                   "width": source.width, "height": source.height]
+                                   "width": source.width, "height": source.height,
+                                   "copiedFrom": ["frameId": source.id, "reason": "frame"]]
         if canvas?.pages?.isEmpty == false { body["pageId"] = pageID }
         let data = try await client.data("/api/canvases/\(id)/frames", method: "POST", body: body)
         let frame = try JSONDecoder().decode(DesignFrame.self, from: data)
         if canvas != nil { upsert(frame, into: &canvas!.frames) }
         record(UndoEntry(kind: .create, frameID: frame.id, body: [:]))
         if activePageID == pageID { select(frame.id); viewportCommand += 1 }
+    }
+
+    /// Uncomposed source HTML for the Frame Properties editor. Returns nil on older
+    /// servers (404) or transient failures so the editor can fall back to `frame.html`.
+    func fetchFrameSource(_ frameID: String) async -> FrameSource? {
+        guard let data = try? await client.data("/api/frames/\(frameID)/source", method: "GET") else { return nil }
+        return try? JSONDecoder().decode(FrameSource.self, from: data)
     }
 
     /// False when the move is refused before saving (offline, undoing, editing disabled): the
@@ -537,7 +545,7 @@ final class CanvasModel: ObservableObject {
                     canvas?.frames.removeAll { $0.id == entry.frameID }
                     if selectedID == entry.frameID { select(nil) }
                 case .delete:
-                    let frame = try await restoreFrame(entry.body)
+                    let frame = try await restoreFrame(entry.body, restoredFrom: entry.frameID)
                     if canvas != nil { upsert(frame, into: &canvas!.frames) }
                     // Recreating a deleted frame gives it a new server ID. Older
                     // edits and its original creation must follow the restored copy.
@@ -563,8 +571,9 @@ final class CanvasModel: ObservableObject {
         }
     }
 
-    private func restoreFrame(_ savedBody: [String: Any]) async throws -> DesignFrame {
+    private func restoreFrame(_ savedBody: [String: Any], restoredFrom frameID: String) async throws -> DesignFrame {
         var body = savedBody
+        body["copiedFrom"] = ["frameId": frameID, "reason": "restore"]
         if let pages = canvas?.pages, !pages.contains(where: { $0.id == body["pageId"] as? String }) {
             body["pageId"] = pages.first?.id
         }
@@ -593,7 +602,8 @@ final class CanvasModel: ObservableObject {
     private func recordUpdate(before: DesignFrame, after: DesignFrame, keys: [String]) {
         let old = frameBody(before), new = frameBody(after)
         var inverse: [String: Any] = [:]
-        for key in keys {
+        // Ignore request metadata like `copiedElements`, which is not a frame field.
+        for key in keys where key != "copiedElements" {
             if let value = old[key] as? NSObject, !value.isEqual(new[key]) { inverse[key] = value }
         }
         if !inverse.isEmpty { record(UndoEntry(kind: .update, frameID: after.id, body: inverse)) }
@@ -603,6 +613,12 @@ final class CanvasModel: ObservableObject {
         undoStack.append(entry)
         if undoStack.count > 100 { undoStack.removeFirst() }
     }
+}
+
+struct FrameSource: Decodable, Equatable {
+    let html: String
+    let updatedAt: Double
+    let composed: Bool?
 }
 
 enum CanvasEditError: LocalizedError {

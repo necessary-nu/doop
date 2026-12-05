@@ -20,7 +20,14 @@ import {
   pagesPxAfterKey,
   usePagesPct,
 } from '../lib/pagesSplit'
-import { ContextMenu, ContextMenuTrigger, ContextMenuContent, ContextMenuItem } from './ui/context-menu'
+import {
+  ContextMenu,
+  ContextMenuTrigger,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuSeparator,
+} from './ui/context-menu'
+import { fillsSlot, IntegrationMenuItems } from './IntegrationSlots'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from './ui/select'
 import { useT } from '@/lib/i18n'
 
@@ -314,6 +321,9 @@ export function PagesPanel({ canvasId }: { canvasId: string }) {
             <ContextMenuItem onSelect={() => void copyPageLink(canvas.id, page.id)}>
               {t('panels.pagesCopyLink')}
             </ContextMenuItem>
+            <IntegrationMenuItems slot="pageMenu" props={{ canvasId: canvas.id, page }} />
+            {/* Delete sits apart from an integration's items, not as the last of them */}
+            {!readOnly && fillsSlot('pageMenu') && <ContextMenuSeparator />}
             {!readOnly && (
               <ContextMenuItem
                 tone="danger"

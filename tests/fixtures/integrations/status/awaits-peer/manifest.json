@@ -1,0 +1,7 @@
+{
+  "id": "awaits-peer",
+  "name": "Awaits peer",
+  "version": "1.0.0",
+  "apiVersion": "0.17.0",
+  "server": "server.js"
+}

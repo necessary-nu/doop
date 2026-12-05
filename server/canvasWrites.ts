@@ -34,7 +34,7 @@ import {
   detachInFrame,
 } from './componentActions.ts'
 import { componentReuseNotes } from './reuseNotes.ts'
-import { WriteRefusedError } from './writeRefusal.ts'
+import { assertWriteAllowed, WriteRefusedError } from './writeRefusal.ts'
 import * as propagation from './propagation.ts'
 import {
   EMBEDDED_MIN_LENGTH,
@@ -111,6 +111,12 @@ export type WriteFrameCommand = {
   /** an agent's write: refused, nothing written, if its HTML adds inline data the frame did
    *  not hold, by that surface's rule (`heldOf`) */
   inline?: Surface
+  /** the integrations whose part the writer took out of the HTML itself (a browser runs the `strip`
+   *  of each package it composes before it saves, and names them): every other integration's part is
+   *  taken out of it as it is written. None, for every writer that composes no package's part */
+  stripped?: readonly string[]
+  /** stamped elements copied or moved into this frame, source-checked (`actions.elementCopySources`) */
+  copiedElements?: actions.ElementCopySource
 }
 
 /** One exact find-and-replace in a frame's HTML, matched against the frame as the host holds
@@ -188,13 +194,15 @@ export type StampElementIdCommand = {
 }
 
 /** Several elements of one frame made addressable by id at once, in one annotation write
- *  (actions.stampElementIds): the boot backfill of comments anchored before element ids. Answers
- *  each selector's id, or that it is lost or failed; nothing for a frame being streamed into.
- *  Saved and shown when its operation commits, as every write. */
+ *  (actions.stampElementIds): the boot backfill of comments anchored before element ids, and
+ *  `doop.ensureElementIds`. Answers each selector's id, or that it is lost or failed; nothing for
+ *  a frame being streamed into. Like `stamp-element-id`, a sub-commit that answers once the frame
+ *  carrying the ids is stored; `by` is who the room is told stamped them. */
 export type StampElementIdsCommand = {
   type: 'stamp-element-ids'
   frameId: string
   selectors: string[]
+  by: string
 }
 
 /** The next chunk of a stream into a frame (actions.appendFrameHtml): `start` begins it,
@@ -633,7 +641,11 @@ const local = {
       command.inline &&
       inlineDataRefusal(command.patch.html, frame ? heldOf(frame, command.inline) : '', command.inline)
     if (inline) return { ok: false, inline }
-    return actions.updateFrame(command.frameId, command.patch, command.actor, command.replace ? { replace: true } : {})
+    return actions.updateFrame(command.frameId, command.patch, command.actor, {
+      ...(command.replace ? { replace: true } : {}),
+      ...(command.stripped?.length ? { stripped: new Set(command.stripped) } : {}),
+      ...(command.copiedElements ? { copiedElements: command.copiedElements } : {}),
+    })
   },
   'append-frame-html': (_canvasId, command) => appendLocally(command),
   'settle-stream': (_canvasId, command) => actions.settleStream(command.frameId, command.lastActivity),
@@ -666,7 +678,7 @@ const local = {
     actions.restoreFrameVersion(command.frameId, command.versionId, command.actor),
   'stamp-element-id': (_canvasId, command) =>
     actions.ensureElementId(command.frameId, command.selector, command.by, command.like),
-  'stamp-element-ids': (_canvasId, command) => actions.stampElementIds(command.frameId, command.selectors),
+  'stamp-element-ids': (_canvasId, command) => actions.stampElementIds(command.frameId, command.selectors, command.by),
 } satisfies {
   [Type in CanvasWrite['type']]: (canvasId: string, command: Extract<CanvasWrite, { type: Type }>) => unknown
 }
@@ -695,6 +707,8 @@ export function runCanvasWrite<const C extends CanvasWrite>(
   command: C,
 ): Promise<CanvasWriteResult<C>> {
   try {
+    const need = command.type === 'stamp-element-id' || command.type === 'stamp-element-ids' ? 'comment' : 'edit'
+    assertWriteAllowed(canvasId, need)
     checkCommand(canvasId, command)
     /* refused alike wherever it runs: it depends on the command alone */
     const unbalanced = command.type === 'edit-frame-html' && unbalancedEdit(command.find, command.replace)

@@ -656,6 +656,11 @@ export type ClientMessage =
        *  without it is sent every frame composed, and sent it again when the tokens or
        *  a component's stylesheet change */
       composesFrames?: boolean
+      /** with `composesFrames`: the integration packages whose part the browser composes into
+       *  each frame itself, by id (each whose client loaded there with a `compose`). The server
+       *  composes the others' parts into the frames it sends, all of them for a join without it
+       *  or a signed-out guest's, and sends a frame again when one of them restyles it */
+      composesIntegrations?: string[]
       pageId?: string
       frameId?: string
     }
@@ -687,6 +692,13 @@ export type ServerMessage =
       selfColor: string
       /** id of the client bundle the server is serving; 'dev' outside production */
       serverBuild: string
+      /** each integration package's room data for this person, by package id: what its
+       *  `initData` answered. A signed-out guest is sent none */
+      integrations?: Record<string, unknown>
+      /** of the packages the join named as composed by the browser, those whose room data could
+       *  not be read (`initData` failed or ran past its bound): the server composes their part
+       *  into the frames it sends this connection, so the browser does not, nor says it does */
+      integrationsComposed?: string[]
     }
   /** the share link changed: the receiver's role on this canvas now */
   | { type: 'role'; role: CanvasRole }
@@ -751,6 +763,9 @@ export type ServerMessage =
   | { type: 'asset:described'; assetId: string; description: string }
   | { type: 'canvas:deleted' }
   | { type: 'activity'; item: ActivityItem }
+  /** what the integration package `id` sent the room (its `doop.broadcast`), once the
+   *  operation that sent it committed; never sent to a signed-out guest */
+  | { type: 'integration'; id: string; payload: unknown }
 
 const CURSOR_PALETTE = [
   '#2743EE', // cursor blue — the brand accent leads

@@ -13,7 +13,6 @@ import {
 } from './ui/context-menu'
 import { cn } from '@/lib/utils'
 import {
-  TAB_SHORTCUTS,
   closeAllTabs,
   closeOtherTabs,
   closeTab,
@@ -24,7 +23,7 @@ import {
   useTabs,
 } from '../lib/desktop'
 import { chordHint } from '../lib/actions/chords'
-import { NEW_CANVAS_SHORTCUT } from '../lib/actions/registry'
+import { NEW_CANVAS_SHORTCUT, TAB_SHORTCUTS } from '../lib/actions/editorKeys'
 import { hasInsetTrafficLights, isDesktopShell } from '../lib/shell'
 import { useWindowFrame } from '../lib/windowFrame'
 import { WindowControls } from './WindowControls'

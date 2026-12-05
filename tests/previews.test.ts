@@ -14,8 +14,10 @@ const mocks = vi.hoisted(() => ({
 vi.mock('../server/screenshot.ts', () => ({ renderFrame: mocks.renderFrame }))
 /* what a render is supplied by its canvas is read off the store; here every frame names one token */
 vi.mock('../server/frameCompose.ts', () => ({
-  stampRender: (stamp: RenderStamp, source: Frame) =>
-    stampDependencies(source.canvasId, stamp, [tokenDependency('--ink')]),
+  stampRender: (stamp: RenderStamp, source: Frame) => {
+    if (source.id.startsWith('incomplete-')) stamp.incomplete = true
+    return stampDependencies(source.canvasId, stamp, [tokenDependency('--ink')])
+  },
 }))
 vi.mock('../server/storage.ts', () => ({
   putObject: mocks.putObject,
@@ -136,6 +138,44 @@ describe('getImage', () => {
     expect(r.status === 'ok' && r.buf.toString()).toBe('stored')
   })
 
+  it('concurrent preview requests during an incomplete render never cache it as current', async () => {
+    let finishRender!: (buf: Buffer) => void
+    mocks.renderFrame.mockImplementationOnce(() => new Promise<Buffer>((resolve) => (finishRender = resolve)))
+    const f = frame({ id: 'incomplete-concurrent', canvasId: 'concurrent-incomplete' })
+    /* two concurrent requests with different quality keys both enter thumbs.createWithStamp */
+    const first = getImage(f, req({ preview: true, quality: 90 }))
+    const second = getImage(f, req({ preview: true, quality: 80 }))
+    await vi.waitFor(() => expect(mocks.renderFrame).toHaveBeenCalledTimes(1))
+    finishRender(Buffer.from('partial'))
+    expect(await Promise.all([first, second])).toEqual([
+      { status: 'ok', buf: Buffer.from('partial') },
+      { status: 'ok', buf: Buffer.from('partial') },
+    ])
+    /* neither cached entry may be treated as current because the shared stamp was marked incomplete */
+    mocks.renderFrame.mockResolvedValue(Buffer.from('complete'))
+    expect(await getImage(f, req({ preview: true, quality: 80 }))).toEqual({
+      status: 'ok',
+      buf: Buffer.from('complete'),
+    })
+    expect(mocks.renderFrame).toHaveBeenCalledTimes(2)
+  })
+
+  it('concurrent preview requests share dependencies so bumpStyle retires both cache entries', async () => {
+    let finishRender!: (buf: Buffer) => void
+    mocks.renderFrame.mockImplementationOnce(() => new Promise<Buffer>((resolve) => (finishRender = resolve)))
+    const f = frame({ id: 'shared-deps', canvasId: 'concurrent-deps' })
+    const first = getImage(f, req({ preview: true, quality: 90 }))
+    const second = getImage(f, req({ preview: true, quality: 80 }))
+    await vi.waitFor(() => expect(mocks.renderFrame).toHaveBeenCalledTimes(1))
+    finishRender(Buffer.from('v1'))
+    await Promise.all([first, second])
+    /* bumping the dependency must retire the second request's cache entry too */
+    bumpStyle('concurrent-deps', tokenDependency('--ink'))
+    mocks.renderFrame.mockResolvedValue(Buffer.from('v2'))
+    expect(await getImage(f, req({ preview: true, quality: 80 }))).toEqual({ status: 'ok', buf: Buffer.from('v2') })
+    expect(mocks.renderFrame).toHaveBeenCalledTimes(2)
+  })
+
   it('primeImage seeds the png cache so the card load after a screenshot is not metered', async () => {
     const ip = 'chatgpt-card-ip'
     for (let i = 0; i < 12; i++) await getImage(frame(), req({ ip }))
@@ -148,5 +188,13 @@ describe('getImage', () => {
     expect(mocks.renderFrame).toHaveBeenCalledTimes(12)
     /* the prime is per frame version: an edit needs a real render again */
     expect((await getImage({ ...f, updatedAt: 2 }, png)).status).toBe('rate-limited')
+  })
+
+  it('primeImage ignores an incomplete render stamp so /i retries instead of serving it', async () => {
+    const f = frame({ id: 'incomplete-prime' })
+    primeImage(f, 1, Buffer.from('incomplete'), { ...renderStamp(f), incomplete: true })
+    mocks.renderFrame.mockResolvedValueOnce(Buffer.from('complete'))
+    expect(await getImage(f, req({ ext: 'png', scale: 1 }))).toEqual({ status: 'ok', buf: Buffer.from('complete') })
+    expect(mocks.renderFrame).toHaveBeenCalledTimes(1)
   })
 })

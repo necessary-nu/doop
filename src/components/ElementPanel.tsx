@@ -16,7 +16,15 @@ import {
   type GeometryEdit,
   type StylePatch,
 } from '../lib/frameBridge'
-import { ancestorsOf, buildLayerTree, elementHtml, findLayer, layerName } from '../lib/layers'
+import {
+  ancestorsOf,
+  buildLayerTree,
+  elementHtml,
+  elementIdAt,
+  findLayer,
+  isElementHidden,
+  layerName,
+} from '../lib/layers'
 import { replaceLayerHtml } from '../lib/layerEdits'
 import {
   aspectRatio,
@@ -51,6 +59,7 @@ import { Textarea } from './ui/textarea'
 import { ImageFill } from './ImageFill'
 import { InteractionsPanel } from './InteractionsPanel'
 import { ComponentSection } from './ComponentSection'
+import { IntegrationSections } from './IntegrationSlots'
 import { Tooltip } from './ui/tooltip'
 import { familyWeights, fontStack, libraryFamilies } from '../../shared/fonts'
 import { WEB_FONTS, webFontStack } from '../../shared/webFonts'
@@ -191,6 +200,14 @@ export function ElementPanel({
 
   const tree = useMemo(() => buildLayerTree(frame.html), [frame.html])
   const node = useMemo(() => findLayer(tree, selector), [tree, selector])
+  const inSource = useMemo(
+    () => node !== null || isElementHidden(frame.html, selector) !== null,
+    [node, frame.html, selector],
+  )
+  const elementId = useMemo(
+    () => (node ? node.elementId : inSource ? (elementIdAt(frame.html, selector) ?? undefined) : undefined),
+    [node, inSource, frame.html, selector],
+  )
   const parentNode = useMemo(() => ancestorsOf(tree, selector)?.at(-1) ?? null, [tree, selector])
   const hasText = useMemo(() => {
     if (info) return info.hasText
@@ -372,6 +389,9 @@ export function ElementPanel({
               </div>
             ) : (
               <Waiting hasText={hasText} />
+            )}
+            {!multiple && inSource && (
+              <IntegrationSections slot="elementSection" props={{ frame, selector, elementId }} />
             )}
             {!multiple && <LayerExportSection frame={frame} target={{ selector, name: name ?? 'element' }} />}
           </PanelBody>

@@ -50,9 +50,19 @@ import {
   PROTOTYPES,
   SYSTEM_FIRST,
 } from './guide.ts'
-import { TOOL_SHAPES, type SharedToolName, type ToolShape } from './agentToolShapes.ts'
+import { checkedCall, jsonSchemaOf, TOOL_SHAPES, type SharedToolName, type ToolShape } from './agentToolShapes.ts'
+import {
+  canReadCanvas,
+  canvasesReadByCall,
+  integrationsBrief,
+  resultBlocks,
+  runIntegrationTools,
+  type RunIntegrationTool,
+} from './residentIntegrationTools.ts'
+import type { McpToolResult } from './extensions.ts'
+import { tracingFrameWrites } from './frameWriteTrace.ts'
+import { doopMcpToolNames } from './mcp.ts'
 import { z } from 'zod'
-import { plainWording } from './zodWording.ts'
 import {
   catalog,
   compactFrameHtml,
@@ -115,6 +125,7 @@ import { isCanvasComment, isFrameComment } from '../shared/comments.ts'
 import { websiteAccessErrorMessage } from './websiteAccess.ts'
 import { executeGuardedBatch } from './guardedBatch.ts'
 import { runRepoCards } from './githubRecon.ts'
+import type { HarnessTool } from './localAgentRuns.ts'
 import { retryModelTurn } from './modelTurnRetry.ts'
 import { recordAgentFeedback } from './agentFeedback.ts'
 import { AGENT_IDEA_CATEGORIES, AGENT_ISSUE_CATEGORIES, type AgentFeedbackCategory } from '../shared/agentFeedback.ts'
@@ -358,6 +369,13 @@ interface RunState extends CheckState {
   /** component writes that took (made, changed, restored, imported, pulled or
    *  deleted): work a card can ask for on its own, often with no frame edited */
   componentWrites: number
+  /** integration tool calls that succeeded on a tool not marked read-only (a ticket
+   *  filed, a translation saved): work a card can ask for on its own */
+  integrationWrites: number
+  /** the integrations' tools as this run has them, captured for it on first use */
+  integrationTools?: RunIntegrationTool[]
+  /** fires when the run is stopped: an integration tool call in flight is stopped with it */
+  stop?: AbortSignal
   /** some of the run's work was queued by an automation: such a run never sets approval,
    *  which would sign off its own output and could start the automation again */
   automated?: boolean
@@ -385,6 +403,7 @@ export function newRunState(overrides: Partial<RunState> = {}): RunState {
     awaitingThreads: new Set(),
     tokenWrites: 0,
     arrangeWrites: 0,
+    integrationWrites: 0,
     ...overrides,
   }
 }
@@ -455,16 +474,20 @@ function deliverableFrameIds(runState: RunState): string[] {
 }
 
 /** Whether the run has delivered anything a card can ask for: a frame of its
- *  own changed or created, or a token, arrangement or component write that took.
- *  Exported for tests. */
+ *  own changed or created, or a token, arrangement, component or integration
+ *  write that took. Exported for tests. */
 export function deliveredWork(
-  runState: Pick<RunState, 'mutatedFrames' | 'sourceFrames' | 'tokenWrites' | 'arrangeWrites' | 'componentWrites'>,
+  runState: Pick<
+    RunState,
+    'mutatedFrames' | 'sourceFrames' | 'tokenWrites' | 'arrangeWrites' | 'componentWrites' | 'integrationWrites'
+  >,
 ): boolean {
   return (
     deliverableFrameIds(runState as RunState).length > 0 ||
     runState.tokenWrites > 0 ||
     runState.arrangeWrites > 0 ||
-    runState.componentWrites > 0
+    runState.componentWrites > 0 ||
+    runState.integrationWrites > 0
   )
 }
 
@@ -820,6 +843,7 @@ async function runAgent(canvasId: string, agentName: string, stalled: Set<string
       ...(comments[0] ? { placement: placementFor(comments[0], canvas) } : {}),
       automated: cards.some(isAutomationCard),
       ...(payer ? { checkAccess: checkRequesterAccess } : {}),
+      stop: abort.signal,
     })
     let refused = false
     let crashed = false
@@ -940,6 +964,9 @@ async function runAgent(canvasId: string, agentName: string, stalled: Set<string
             },
           ]
         : []
+      /* the integrations' tools and what their guide lines say about them, as get_guide gives them over MCP */
+      const integrationsText = integrationsBrief(integrationToolsOf(runState, canvasId, actor))
+      const integrationsBlock = integrationsText ? [{ text: integrationsText }] : []
       const noVisionBlock = runState.vision
         ? []
         : [
@@ -955,6 +982,7 @@ async function runAgent(canvasId: string, agentName: string, stalled: Set<string
           ? SERVER_MAX_REDESIGN_TURNS
           : SERVER_MAX_TURNS
       const deadline = Date.now() + RUN_TIME_LIMIT_MS
+      const tools = runTools(canvasId, actor, runState)
       /* the model call's own failures, the only errors a card may quote as the
          connection's words; anything else in the run is ours */
       const runModel = (request: AgentTurnRequest) =>
@@ -975,14 +1003,13 @@ async function runAgent(canvasId: string, agentName: string, stalled: Set<string
             ...existingStyleBlock.map((b) => b.text),
             ...componentsBlock.map((b) => b.text),
             ...librariesBlock.map((b) => b.text),
+            ...integrationsBlock.map((b) => b.text),
           ].join('\n\n'),
-          // Image generation uses a separate paid model account; the local CLI
-          // connection must never imply that the user's subscription covers it.
-          tools: TOOLS.filter((tool) => tool.name !== 'generate_image'),
+          tools: harnessTools(canvasId, actor, runState),
           maxTurns: HARNESS_MAX_TURNS,
           isCanceled: canceled,
           signal: abort.signal,
-          execute: async (block) => {
+          execute: async (block, closing) => {
             if (runState.blockedWebsiteAccess)
               return {
                 type: 'tool_result',
@@ -1002,7 +1029,7 @@ async function runAgent(canvasId: string, agentName: string, stalled: Set<string
                are in front of the model (calls sent together in one message are the
                exception, and only a run stopped at its limit reads this) */
             markChecksSeen(runState)
-            return execTool(block, canvasId, actor, runState)
+            return execTool(block, canvasId, actor, runState, closing)
           },
         })
         if (canceled()) return 'ran'
@@ -1039,9 +1066,10 @@ async function runAgent(canvasId: string, agentName: string, stalled: Set<string
                   ...existingStyleBlock,
                   ...componentsBlock,
                   ...librariesBlock,
+                  ...integrationsBlock,
                   ...noVisionBlock,
                 ],
-                tools: TOOLS,
+                tools,
                 messages,
                 signal: abort.signal,
               }),
@@ -1231,7 +1259,7 @@ async function runAgent(canvasId: string, agentName: string, stalled: Set<string
     if (unverifiedMutation)
       actions.setAgentStatus(canvasId, actor, 'Change not verified — waiting for a retry', { failed: true })
     console.log(
-      `[resident] run end canvas=${canvasId} agent=${role.name} turns=${turnsUsed} finished=${finished} capped=${capped} refused=${refused} crashed=${crashed} mutations=${runState.mutatedFrames.size} sources=${runState.sourceFrames.size} deliverables=${deliverableFrames.length} tokenWrites=${runState.tokenWrites} arrangeWrites=${runState.arrangeWrites} componentWrites=${runState.componentWrites} verified=${runState.verifiedFrames.size}`,
+      `[resident] run end canvas=${canvasId} agent=${role.name} turns=${turnsUsed} finished=${finished} capped=${capped} refused=${refused} crashed=${crashed} mutations=${runState.mutatedFrames.size} sources=${runState.sourceFrames.size} deliverables=${deliverableFrames.length} tokenWrites=${runState.tokenWrites} arrangeWrites=${runState.arrangeWrites} componentWrites=${runState.componentWrites} integrationWrites=${runState.integrationWrites} verified=${runState.verifiedFrames.size}`,
     )
     let summary = ''
     if (finished) {
@@ -1413,12 +1441,6 @@ function residentParameters<Shape extends ToolShape>(
     fields[key] = description ? kept.describe(description) : kept
   }
   return z.object({ ...fields, ...extend })
-}
-
-/** Parameters as the model reads them: JSON Schema, converted with the options the MCP SDK converts with
- *  (`toJsonSchemaCompat` there: zod's own converter, draft 7, the input side of a transform). */
-function jsonSchemaOf(parameters: z.ZodObject): Anthropic.Tool['input_schema'] {
-  return z.toJSONSchema(parameters, { target: 'draft-7', io: 'input' }) as Anthropic.Tool['input_schema']
 }
 
 /** canvas_id on the reads that may look past the run's canvas (READS_ELSEWHERE): MCP names a canvas on every call,
@@ -1820,14 +1842,6 @@ const TOOL_PARAMETERS = new Map<string, z.ZodObject>(
   ].map(([name, parameters]) => [name, parameters.loose()]),
 )
 
-/** A value of the wrong type is said once: zod still checks its bounds (a list where text was due is also "too
- *  short"), which says nothing more to the model that sent it. */
-function withoutBoundsOfWrongTypes(issues: z.core.$ZodIssue[]): z.core.$ZodIssue[] {
-  const at = (issue: z.core.$ZodIssue) => JSON.stringify(issue.path)
-  const wrongTypes = new Set(issues.filter((issue) => issue.code === 'invalid_type').map(at))
-  return issues.filter((issue) => issue.code === 'invalid_type' || !wrongTypes.has(at(issue)))
-}
-
 /** A tool's parameter names before it took MCP's: a model copying an earlier call keeps working. */
 const OLD_SPELLINGS: Partial<Record<string, Record<string, string>>> = {
   edit_frame_html: { find: 'old_str', replace: 'new_str' },
@@ -1835,11 +1849,13 @@ const OLD_SPELLINGS: Partial<Record<string, Record<string, string>>> = {
 }
 
 /**
- * A call's input checked against the parameters its model was shown, as an MCP call is before its handler runs:
- * refused with what is wrong, or handed on as the check made it (text trimmed, defaults filled in). An optional
- * parameter given as null counts as not given, as the handlers read it before they were checked.
+ * A call's input checked against the parameters its model was shown (`checkedCall`), a tool's old spellings read as
+ * the new ones first. The resident-only tools with a hand-written schema are not checked.
  */
-function checkedInput(name: string, input: unknown): { ok: true; input: unknown } | { ok: false; error: string } {
+async function checkedInput(
+  name: string,
+  input: unknown,
+): Promise<{ ok: true; input: unknown } | { ok: false; error: string }> {
   const parameters = TOOL_PARAMETERS.get(name)
   if (!parameters) return { ok: true, input }
   const given: Record<string, unknown> = { ...(typeof input === 'object' && input !== null ? input : {}) }
@@ -1848,22 +1864,7 @@ function checkedInput(name: string, input: unknown): { ok: true; input: unknown 
       given[current] = given[old]
       delete given[old]
     }
-  const shape: Partial<ToolShape> = parameters.shape
-  for (const [key, value] of Object.entries(given)) {
-    const field = shape[key]
-    if (value === null && field?.isOptional() && !field.isNullable()) delete given[key]
-  }
-  const checked = parameters.safeParse(given, { error: plainWording })
-  if (checked.success) return { ok: true, input: checked.data }
-  const issues = withoutBoundsOfWrongTypes(checked.error.issues).map(
-    (issue) => `${issue.path.join('.') || 'input'}: ${issue.message}`,
-  )
-  return { ok: false, error: `Invalid arguments for ${name}: ${issues.join('; ')}` }
-}
-
-function canReadCanvas(userId: string, canvasId: string): boolean {
-  const other = store.getCanvas(canvasId)
-  return !!other && roleAllows(canvasRole(userId, other), 'view')
+  return checkedCall(name, parameters, given)
 }
 
 function canEditCanvas(userId: string, canvasId: string): boolean {
@@ -1902,34 +1903,118 @@ function canvasReadElsewhere(tool: string, input: unknown, canvasId: string): st
   return other && other !== canvasId ? other : undefined
 }
 
-/** A call that reads another canvas, run with that canvas in memory and held, as MCP holds the canvases a call names
- *  (server/toolLoads.ts). The run's own canvas is held for its whole sweep. */
-async function withCanvasHeld(
-  otherId: string | undefined,
+/** A call that reads other canvases, run with each of them in memory and held, as MCP holds the canvases a call
+ *  names (server/toolLoads.ts). The run's own canvas is held for its whole sweep. */
+async function withCanvasesHeld(
+  otherIds: readonly string[],
   tool: string,
   run: () => Promise<Anthropic.ToolResultBlockParam>,
   fail: (msg: string) => Anthropic.ToolResultBlockParam,
 ): Promise<Anthropic.ToolResultBlockParam> {
-  if (!otherId) return run()
+  if (!otherIds.length) return run()
+  for (const otherId of otherIds)
+    try {
+      await store.load(otherId)
+    } catch {
+      /* a canvas that cannot be loaded: the read fails, never an empty canvas */
+      return fail(`canvas ${otherId} could not be read just now; try again shortly`)
+    }
+  const releases = otherIds.map((otherId) => store.hold(otherId))
   try {
-    await store.load(otherId)
-  } catch {
-    /* a canvas that cannot be loaded: the read fails, never an empty canvas */
-    return fail(`canvas ${otherId} could not be read just now; try again shortly`)
-  }
-  const release = store.hold(otherId)
-  try {
-    await settleForRead(tool, [otherId])
+    await settleForRead(tool, [...otherIds])
     return await run()
   } finally {
-    release()
+    for (const release of releases) release()
   }
 }
 
-/** The resident agents' tool names; tests hold them to the MCP server's (agentToolParity.test.ts). */
-/** The tools a resident run is offered, as the model sees them. */
+/** Doop's own tools in a resident run, as the model sees them; the integrations' join them per run (`runTools`). */
 export const RESIDENT_TOOLS: readonly Anthropic.Tool[] = TOOLS
 export const RESIDENT_TOOL_NAMES = TOOLS.map((tool) => tool.name)
+
+/** The integrations' tools for this run, captured the first time it asks, with helpers working for its reader on
+ *  its canvas (server/residentIntegrationTools.ts). */
+function integrationToolsOf(runState: RunState, canvasId: string, actor: Actor): RunIntegrationTool[] {
+  return (runState.integrationTools ??= runIntegrationTools({ canvasId, actor, reader: readerOf(runState) }, [
+    ...RESIDENT_TOOL_NAMES,
+    ...doopMcpToolNames(),
+  ]))
+}
+
+/** Every tool a run is offered, as its model sees them: Doop's, then the integrations'. Exported for tests. */
+export function runTools(canvasId: string, actor: Actor, runState: RunState): Anthropic.Tool[] {
+  return [...TOOLS, ...integrationToolsOf(runState, canvasId, actor).map((entry) => entry.tool)]
+}
+
+/** The tools a run hands the desktop harness and the Gemini pilot, which list them over MCP: the integrations' with
+ *  their titles and annotations, which MCP carries and the model APIs do not. */
+function harnessTools(canvasId: string, actor: Actor, runState: RunState): HarnessTool[] {
+  return [
+    // Image generation uses a separate paid model account; the local CLI
+    // connection must never imply that the user's subscription covers it.
+    ...TOOLS.filter((tool) => tool.name !== 'generate_image'),
+    ...integrationToolsOf(runState, canvasId, actor).map(({ tool, title, annotations }) => ({
+      ...tool,
+      ...(title ? { title } : {}),
+      ...(annotations ? { annotations } : {}),
+    })),
+  ]
+}
+
+/** One integration tool call, inside its operation (execTool) with `others`, the other canvases it reads, held. The
+ *  frames on the run's canvas the call itself created or wrote (`tracingFrameWrites`: its own writes, not another
+ *  writer's that land meanwhile), and whose version moved by its end, are the run's changes, which it has to look at
+ *  before it finishes as it does its own writes (server/changeChecks.ts); a success on a tool not marked read-only is
+ *  delivered work. A read-only tool's call makes neither, whatever it wrote (an element-id stamp). A call that throws,
+ *  its answer refused or its time or run up among it (`callIntegrationTool`, stopped by the run's `stop` and the
+ *  harness's `closing`), has what it wrote undone and answers its message. */
+async function runIntegrationTool(
+  integration: RunIntegrationTool,
+  block: Anthropic.ToolUseBlockParam,
+  canvasId: string,
+  runState: RunState,
+  others: readonly string[],
+  closing: AbortSignal | undefined,
+): Promise<Anthropic.ToolResultBlockParam> {
+  const versions = new Map(store.getCanvas(canvasId)?.frames.map((frame) => [frame.id, frame.updatedAt]))
+  const before = savepoint()
+  let result: McpToolResult
+  let written: ReadonlySet<string>
+  let isError: boolean
+  let content: Anthropic.ToolResultBlockParam['content']
+  try {
+    const canvasIds = [canvasId, ...others]
+    const stops = [runState.stop, closing].filter((stop) => stop !== undefined)
+    const signal = stops.length ? AbortSignal.any(stops) : undefined
+    ;({ result, written } = await tracingFrameWrites(() =>
+      integration.run(block.input as Record<string, unknown>, {
+        id: block.id,
+        canvasIds,
+        ...(signal ? { signal } : {}),
+      }),
+    ))
+    isError = Boolean(result.isError)
+    content = resultBlocks(result)
+  } catch (error) {
+    before.undo()
+    return {
+      type: 'tool_result',
+      tool_use_id: block.id,
+      content: error instanceof Error ? error.message : 'tool failed',
+      is_error: true,
+    }
+  }
+  if (!integration.readOnly)
+    for (const frame of store.getCanvas(canvasId)?.frames ?? [])
+      if (written.has(frame.id) && versions.get(frame.id) !== frame.updatedAt) noteFrameChange(runState, frame.id)
+  if (!isError && !integration.readOnly) runState.integrationWrites += 1
+  return {
+    type: 'tool_result',
+    tool_use_id: block.id,
+    content,
+    ...(isError ? { is_error: true } : {}),
+  }
+}
 
 /* tall frames (imported landing pages) are CROPPED to the top 4000px at full
    detail rather than downscaled to mush; width still scales down if it would
@@ -1998,14 +2083,17 @@ async function previewImageBlocks(canvasId: string, def: ComponentDef, combos: R
   return imageBlocks(image, choice.big, note && `Note: ${note}`)
 }
 
-/** Runs one tool call of the resident's loop. Exported for tests. */
+/** Runs one tool call of the resident's loop. `closing` fires when the harness relaying the call closes the run; an
+ *  integration's call is stopped by it, as by the run's own `stop`. Exported for tests. */
 export async function execTool(
   given: Anthropic.ToolUseBlockParam,
   canvasId: string,
   actor: ReturnType<typeof actions.resolveActor>,
   runState: RunState,
+  closing?: AbortSignal,
 ): Promise<Anthropic.ToolResultBlockParam> {
-  const checked = checkedInput(given.name, given.input)
+  const integration = integrationToolsOf(runState, canvasId, actor).find((entry) => entry.tool.name === given.name)
+  const checked = integration ? await integration.check(given.input) : await checkedInput(given.name, given.input)
   const block = checked.ok ? { ...given, input: checked.input } : given
   const input = block.input as { frame_id: string } & Record<string, string>
   const fail = (msg: string): Anthropic.ToolResultBlockParam => ({
@@ -2020,9 +2108,9 @@ export async function execTool(
     content,
   })
 
-  const toCheckBefore = uncheckedKey(uncheckedChanges(runState, canvasId))
-  /* a read of another canvas goes only where the person the run works for can look */
-  const elsewhere = checked.ok ? canvasReadElsewhere(block.name, block.input, canvasId) : undefined
+  const uncheckedBefore = uncheckedChanges(runState, canvasId)
+  const toCheckBefore = uncheckedKey(uncheckedBefore)
+  const uncheckedIdsBefore = new Set(uncheckedBefore.flatMap((item) => item.frameIds))
   const reader = readerOf(runState)
   if (
     (runState.requesterId && !canEditCanvas(runState.requesterId, canvasId)) ||
@@ -2030,6 +2118,15 @@ export async function execTool(
   ) {
     return fail('Your access to this canvas changed — work stopped.')
   }
+  /* a read of another canvas goes only where the person the run works for can look; an integration's tool is
+     handed every one it names that they may view, and its own canvasFor refuses the rest */
+  const elsewhere = checked.ok && !integration ? canvasReadElsewhere(block.name, block.input, canvasId) : undefined
+  const others =
+    checked.ok && integration
+      ? canvasesReadByCall(block.input as Record<string, unknown>, { canvasId, reader })
+      : elsewhere
+        ? [elsewhere]
+        : []
   const outOfReach = !!elsewhere && !(reader && canReadCanvas(reader, elsewhere))
   /* one tool call is one operation, as over MCP: a work budget of its own (server/workBudget.ts) */
   const answered = !checked.ok
@@ -2040,12 +2137,14 @@ export async function execTool(
             ? `no canvas with id ${input.canvas_id} that the person you work for can view`
             : FRAME_NOT_READABLE,
         )
-      : await withCanvasHeld(
-          elsewhere,
+      : await withCanvasesHeld(
+          others,
           block.name,
           () =>
             runOperation(`resident ${block.name}`, canvasId, () =>
-              runResidentTool(canvasId, block, actor, runState, input, elsewhere, ok, fail),
+              integration
+                ? runIntegrationTool(integration, block, canvasId, runState, others, closing)
+                : runResidentTool(canvasId, block, actor, runState, input, elsewhere, ok, fail),
             ).catch((error: unknown) => {
               if (error instanceof WriteRefusedError) return fail(error.message)
               throw error
@@ -2053,8 +2152,11 @@ export async function execTool(
           fail,
         )
   /* a call that changed what is left to look at says what is left: the desktop harness
-     has no turn of its own to be reminded in */
-  return !answered.is_error && uncheckedKey(uncheckedChanges(runState, canvasId)) !== toCheckBefore
+     has no turn of its own to be reminded in. Even an isError call that left a committed
+     frame mutation unchecked needs the reminder. */
+  const uncheckedAfter = uncheckedChanges(runState, canvasId)
+  const hasNewUnchecked = uncheckedAfter.some((item) => item.frameIds.some((id) => !uncheckedIdsBefore.has(id)))
+  return uncheckedKey(uncheckedAfter) !== toCheckBefore && (!answered.is_error || hasNewUnchecked)
     ? withNote(answered, stillToCheckOn(runState, canvasId))
     : answered
 }

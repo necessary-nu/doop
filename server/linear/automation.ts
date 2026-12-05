@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import type { LinearStep } from '../../shared/automations.ts'
+import { MAX_PROMPT, type IntegrationStep } from '../../shared/automations.ts'
 import { AutomationPullError } from '../extensions.ts'
 import { getConnection } from './connection.ts'
 import { agentToken, getInstallation } from './oauth.ts'
@@ -13,6 +13,33 @@ async function tokenFor(userId: string) {
   return agentToken(installation.organizationId)
 }
 
+/** Text as a saved step keeps it: trimmed and clipped, '' for anything else, a missing field included (optional, since
+ *  zod 4 refuses a missing key before a transform sees it). */
+const text = (max: number) =>
+  z
+    .unknown()
+    .optional()
+    .transform((v) => (typeof v === 'string' ? v.trim().slice(0, max) : ''))
+
+/** A Linear step's own fields: the team the ticket goes to, its title and description. */
+const linearStepFields = z.object({ teamId: text(100), title: text(200), description: text(MAX_PROMPT) })
+
+type LinearStep = IntegrationStep & z.output<typeof linearStepFields>
+
+function linearStep(step: IntegrationStep): LinearStep {
+  return { ...step, ...linearStepFields.parse(step) }
+}
+
+export const linearAutomationStep = {
+  schema: linearStepFields,
+  incomplete(saved: IntegrationStep): string | undefined {
+    const step = linearStep(saved)
+    if (!step.teamId) return 'Choose a Linear team'
+    if (!step.title) return 'Write a Linear ticket title'
+    return undefined
+  },
+}
+
 export async function automationTeams(userId: string) {
   const token = await tokenFor(userId)
   const result = await linearQuery(
@@ -24,7 +51,8 @@ export async function automationTeams(userId: string) {
   return result.teams.nodes
 }
 
-export async function createAutomationIssue(step: LinearStep, ownerId: string, context: string) {
+export async function createAutomationIssue(saved: IntegrationStep, ownerId: string, context: string) {
+  const step = linearStep(saved)
   try {
     const token = await tokenFor(ownerId)
     const result = await linearQuery(

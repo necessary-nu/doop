@@ -43,6 +43,8 @@ interface Run {
   request: LocalHarnessRequest
   expiresAt: number
   active: boolean
+  /** aborted as the run ends: what each tool call is handed (`LocalHarnessRequest.execute`) */
+  stop: AbortController
   tail: Promise<unknown>
 }
 
@@ -62,6 +64,7 @@ class GeminiCloudRuns {
       token: randomBytes(32).toString('hex'),
       expiresAt: Date.now() + GEMINI_CLOUD_TIMEOUT_MS,
       active: true,
+      stop: new AbortController(),
       tail: Promise.resolve(),
     }
     this.runs.set(id, run)
@@ -106,6 +109,8 @@ class GeminiCloudRuns {
       }
     } finally {
       run.active = false
+      /* a call in flight that can stop does, so the wait below ends */
+      run.stop.abort()
       await run.tail
       this.runs.delete(id)
       await dispatcher.close()
@@ -118,12 +123,15 @@ class GeminiCloudRuns {
     name: string,
     input: Record<string, unknown>,
     canExecute: () => Promise<boolean>,
+    signal?: AbortSignal,
   ) {
     const run = this.authorized(id, token)
     if (!run || !run.request.tools.some((tool) => tool.name === name)) throw new Error('Run or tool unavailable')
     const result = run.tail.then(async () => {
-      if (!this.authorized(id, token) || !(await canExecute())) throw new Error('Run access revoked')
-      return run.request.execute({ type: 'tool_use', id: randomUUID(), name, input })
+      if (!this.authorized(id, token) || !(await canExecute()) || !this.authorized(id, token))
+        throw new Error('Run access revoked')
+      const closing = signal ? AbortSignal.any([run.stop.signal, signal]) : run.stop.signal
+      return run.request.execute({ type: 'tool_use', id: randomUUID(), name, input }, closing)
     })
     run.tail = result.catch(() => {})
     return result

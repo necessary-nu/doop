@@ -9,6 +9,18 @@ import okio.ByteString
 import org.json.JSONObject
 import java.util.UUID
 
+data class FrameSource(val html:String,val updatedAt:Long,val composed:Boolean) {
+    companion object {
+        fun parse(res:JSONObject,fallback:Frame)=FrameSource(res.getString("html"),res.optLong("updatedAt",fallback.updatedAt),res.optBoolean("composed",false))
+    }
+}
+
+internal fun inversePatch(patch:JSONObject,before:JSONObject):JSONObject {
+    val inverse=JSONObject()
+    patch.keys().forEach { key -> if(key!="copiedElements") inverse.put(key,before.opt(key) ?: JSONObject.NULL) }
+    return inverse
+}
+
 class CanvasModel(val id:String,val client:DoopClient,private val userName:String,parent:CoroutineScope) {
     private val scope=CoroutineScope(parent.coroutineContext+SupervisorJob(parent.coroutineContext[Job]))
     var board by mutableStateOf<Board?>(null);private set
@@ -182,15 +194,18 @@ class CanvasModel(val id:String,val client:DoopClient,private val userName:Strin
         val body=source?.body()?.put("name",source.name+" copy")?.apply { remove("z") } ?: obj("name" to "Untitled frame","width" to 390,"height" to 844,
             "html" to "<!doctype html><html><body style='margin:0;background:white;display:grid;place-items:center;height:100vh;font-family:system-ui;color:#777'><p>What will you make?</p></body></html>")
         body.put("x",right+80).put("y",0).put("pageId",page)
+        if(source!=null && source.id.isNotEmpty()) body.put("copiedFrom",obj("frameId" to source.id,"reason" to "frame"))
         val f=Frame.parse(client.json("/api/canvases/$id/frames","POST",body));upsert(f)
         record(Undo("create",f.id,JSONObject(),f.updatedAt));if(activePage==page) {select(f.id);viewportCommand++}
     }
+    suspend fun fetchFrameSource(frame:Frame):FrameSource = runCatching {
+        FrameSource.parse(client.json("/api/frames/${frame.id}/source"),frame)
+    }.onFailure { if(it is CancellationException) throw it }.getOrElse { FrameSource(frame.html,frame.updatedAt,false) }
     suspend fun patchFrame(frame:Frame,patch:JSONObject) = edit {
         val current=board?.frames?.find { it.id==frame.id } ?: error("This frame was deleted.")
         check(!current.locked || patch.keys().asSequence().toList()==listOf("locked")) { "Unlock the frame before editing it." }
         if(patch.has("html")) check(current.html==frame.html) { "This design changed. Select it again before editing." }
-        val inverse=JSONObject();val before=(if(frame.id in pendingMoves) frame else current).body()
-        patch.keys().forEach { key -> inverse.put(key,before.opt(key) ?: JSONObject.NULL) }
+        val inverse=inversePatch(patch,(if(frame.id in pendingMoves) frame else current).body())
         val saved=Frame.parse(client.json("/api/frames/${frame.id}","PATCH",JSONObject(patch.toString()).put("expectedUpdatedAt",frame.updatedAt)))
         if(board?.frames?.any { it.id==frame.id }==true) upsert(saved)
         record(Undo("update",frame.id,inverse,saved.updatedAt))
@@ -221,6 +236,7 @@ class CanvasModel(val id:String,val client:DoopClient,private val userName:Strin
                     "delete"->{
                         val body=JSONObject(e.body.toString())
                         if(pages.none { it.id==body.string("pageId") }) body.put("pageId",pages.first().id)
+                        body.put("copiedFrom",obj("frameId" to e.frameId,"reason" to "restore"))
                         val saved=try {client.json("/api/canvases/$id/frames","POST",body)} catch(ex:ApiException) {
                             if(ex.status!=400 || ex.message!="page not found") throw ex
                             body.remove("pageId");client.json("/api/canvases/$id/frames","POST",body)

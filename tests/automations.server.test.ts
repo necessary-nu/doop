@@ -1,15 +1,21 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { mountPackage } from './integrationFixtures.ts'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { z } from 'zod'
 import { Client, startServer, type Server } from './harness.ts'
 import {
   AUTOMATION_EXAMPLES,
-  describeSchedule,
   incompleteReason,
   narrowStepRoles,
   nextRunAt,
   normalizeSchedule,
   normalizeSteps,
   wallClock,
+  type IntegrationStep,
   type Step,
+  type StepRules,
 } from '../shared/automations.ts'
 import { AGENT_ROLES, rosterWith } from '../shared/agents.ts'
 import {
@@ -72,10 +78,6 @@ describe('normalize', () => {
       minute: 0,
       tz: 'UTC',
     })
-    /* the clock reads in the runner's locale: 16:00 or 4:00 PM */
-    expect(describeSchedule(normalizeSchedule({ kind: 'weekly', weekday: 5, hour: 16, minute: 0 }))).toMatch(
-      /^Every Friday at (16:00|4:00 PM)$/,
-    )
   })
 
   it('keeps only real steps, and the ids that could name an agent', () => {
@@ -97,7 +99,7 @@ describe('normalize', () => {
       )[1],
     ).toMatchObject({ roles: ['bogus'] })
     expect(normalizeSteps([{ type: 'webhook' }])).toBe(
-      'each step must be a pull, agent task, Slack message or Linear ticket',
+      'each step must be a pull, agent task or a step an installed integration runs',
     )
   })
 
@@ -120,6 +122,40 @@ describe('normalize', () => {
       expect(typeof steps).not.toBe('string')
       if (typeof steps !== 'string') expect(incompleteReason(steps)).toBeUndefined()
     }
+  })
+})
+
+describe('integration steps', () => {
+  /* what a side's registry hands the shared rules for one integration: its
+     schema for the step's own fields and its reason a step cannot run yet */
+  const hub = {
+    schema: z.object({ room: z.string().trim().min(1, 'Name a room'), note: z.string().trim().default('') }),
+    incomplete: (step: IntegrationStep) => (step.room === 'lobby' ? 'Pick a room other than the lobby' : undefined),
+  }
+  const rules: StepRules = (type) => (type === 'hub' ? hub : undefined)
+
+  it('keeps a step an integration runs, its own fields checked and cleaned by that integration', () => {
+    expect(normalizeSteps([{ type: 'hub', room: ' design ', stray: 1, canvasId: ' c1 ' }], rules)).toEqual([
+      { id: 's1', type: 'hub', canvasId: 'c1', room: 'design', note: '' },
+    ])
+    expect(normalizeSteps([{ id: 'ping', type: 'hub', room: ' ', canvasId: 'c1' }], rules)).toBe(
+      'hub step room: Name a room',
+    )
+    expect(normalizeSteps([{ type: 'gone', canvasId: 'c1' }], rules)).toBe(
+      'each step must be a pull, agent task or a step an installed integration runs',
+    )
+  })
+
+  it('asks the integration why its step cannot run yet', () => {
+    const step: IntegrationStep = { id: 's1', type: 'hub', canvasId: 'c1', room: 'lobby' }
+    expect(incompleteReason([step], undefined, rules)).toBe('Pick a room other than the lobby')
+    expect(incompleteReason([{ ...step, room: 'design' }], undefined, rules)).toBeUndefined()
+    /* the canvas comes first, as for every step */
+    expect(incompleteReason([{ ...step, canvasId: '' }], undefined, rules)).toBe('Pick a canvas for every step')
+    /* a step whose integration is gone cannot run, and says so */
+    expect(incompleteReason([{ ...step, type: 'gone' }], undefined, rules)).toBe(
+      'The gone integration is not installed',
+    )
   })
 })
 
@@ -235,18 +271,26 @@ describe('meta', () => {
 /* REST                                                                */
 
 let server: Server
+let packagesDir: string
 let owner: Client
 let other: Client
 
+/* with the fixture integration package mounted beside the built-ins: its step runs as theirs do */
 beforeAll(async () => {
-  server = await startServer()
+  packagesDir = mkdtempSync(path.join(tmpdir(), 'doop-automations-'))
+  mountPackage(path.join(import.meta.dirname, 'fixtures', 'integrations', 'fixture'), path.join(packagesDir, 'fixture'))
+  /* a package's step that never finishes fails its run past this */
+  server = await startServer({ DOOP_INTEGRATIONS_DIR: packagesDir, DOOP_INTEGRATIONS_ACTION_MS: '500' })
   owner = new Client(server)
   await owner.signUp('owner@test.dev', 'Olive Owner')
   other = new Client(server)
   await other.signUp('other@test.dev', 'Otto Other')
 }, 60_000)
 
-afterAll(() => server?.stop())
+afterAll(async () => {
+  await server?.stop()
+  if (packagesDir) rmSync(packagesDir, { recursive: true, force: true })
+})
 
 it('creates, completes, runs and lists an automation for its owner only', async () => {
   const canvas = await (await owner.post('/api/canvases', { name: 'Ads' })).json()
@@ -327,4 +371,205 @@ it('reports Meta as not connected and not configured on a bare server', async ()
   ).json()
   const run = await (await owner.post(`/api/automations/${a.id}/run`)).json()
   expect(run).toMatchObject({ status: 'failed', failure: 'reconnect' })
+})
+
+it('saves and runs a Slack step and a Linear step as before', async () => {
+  const canvas = await (await owner.post('/api/canvases', { name: 'Handoff' })).json()
+  const slack = { id: 'post', type: 'slack', canvasId: canvas.id, channelId: 'C123', message: 'Ready for review' }
+  const linear = {
+    id: 'ticket',
+    type: 'linear',
+    canvasId: canvas.id,
+    teamId: 'team-1',
+    title: 'Review the sizes',
+    description: '',
+  }
+
+  /* the shape stored automations already carry, kept as it came (its text trimmed) */
+  const created = await (
+    await owner.post('/api/automations', {
+      name: 'Handoff',
+      steps: [{ ...slack, channelId: ' C123 ', message: ' Ready for review ', stray: true }, linear],
+    })
+  ).json()
+  expect(created.steps).toEqual([slack, linear])
+  expect(created.nextRunAt).not.toBeNull()
+  /* the editor saves back the steps it read */
+  const resaved = await (await owner.patch(`/api/automations/${created.id}`, { steps: created.steps })).json()
+  expect(resaved.steps).toEqual([slack, linear])
+  expect((await (await owner.get(`/api/automations/${created.id}`)).json()).steps).toEqual([slack, linear])
+
+  /* each integration says what its step still needs, and an incomplete automation is not scheduled */
+  for (const [steps, reason] of [
+    [[{ ...slack, channelId: 'general' }, linear], 'Enter a Slack channel ID'],
+    [[{ ...slack, message: '' }, linear], 'Write a Slack message'],
+    [[slack, { ...linear, teamId: '' }], 'Choose a Linear team'],
+    [[slack, { ...linear, title: ' ' }], 'Write a Linear ticket title'],
+  ] as const) {
+    const saved = await (await owner.patch(`/api/automations/${created.id}`, { steps })).json()
+    expect(saved.nextRunAt).toBeNull()
+    expect(await (await owner.post(`/api/automations/${created.id}/run`)).json()).toMatchObject({
+      status: 'failed',
+      error: reason,
+    })
+  }
+
+  /* a run reaches the step's integration: nothing is connected here, so each asks to be */
+  await owner.patch(`/api/automations/${created.id}`, { steps: [slack, linear] })
+  expect(await (await owner.post(`/api/automations/${created.id}/run`)).json()).toMatchObject({
+    status: 'failed',
+    error: 'Connect Slack in Integrations first.',
+    failure: 'reconnect',
+  })
+  await owner.patch(`/api/automations/${created.id}`, { steps: [linear, slack] })
+  expect(await (await owner.post(`/api/automations/${created.id}/run`)).json()).toMatchObject({
+    status: 'failed',
+    error: 'Connect Linear in Integrations first.',
+    failure: 'reconnect',
+  })
+})
+
+it("checks an integration package's step by its schema and runs it through its runAutomationAction", async () => {
+  const canvas = await (await owner.post('/api/canvases', { name: 'Package steps' })).json()
+  const step = { id: 'mark', type: 'fixture', canvasId: canvas.id, label: 'Hand off' }
+
+  /* the fixture's schema keeps its own fields, cleaned, and drops the rest */
+  const created = await (
+    await owner.post('/api/automations', {
+      name: 'Fixture',
+      steps: [{ ...step, label: '  Hand off  ', stray: true }],
+    })
+  ).json()
+  expect(created.steps).toEqual([step])
+  expect(created.nextRunAt).not.toBeNull()
+
+  /* and refuses a field it does not take, naming it */
+  const refused = await owner.post('/api/automations', { name: 'Fixture', steps: [{ ...step, label: 42 }] })
+  expect(refused.status).toBe(400)
+  expect((await refused.json()).error).toMatch(/^fixture step label: /)
+
+  /* a step the fixture calls incomplete keeps the automation off the schedule, and a run says why */
+  const unnamed = await (
+    await owner.patch(`/api/automations/${created.id}`, { steps: [{ ...step, label: ' ' }] })
+  ).json()
+  expect(unnamed.nextRunAt).toBeNull()
+  expect(await (await owner.post(`/api/automations/${created.id}/run`)).json()).toMatchObject({
+    status: 'failed',
+    error: 'Name the fixture step',
+  })
+
+  /* run, the step's summary is the run's */
+  await owner.patch(`/api/automations/${created.id}`, { steps: [step] })
+  expect(await (await owner.post(`/api/automations/${created.id}/run`)).json()).toMatchObject({
+    status: 'ok',
+    summary: 'Fixture ran “Hand off”',
+    error: null,
+  })
+
+  /* a package asks for a reconnect with the error class the server API hands it */
+  await owner.patch(`/api/automations/${created.id}`, { steps: [{ ...step, label: 'reconnect' }] })
+  expect(await (await owner.post(`/api/automations/${created.id}/run`)).json()).toMatchObject({
+    status: 'failed',
+    error: 'Connect Fixture in Integrations first.',
+    failure: 'reconnect',
+  })
+})
+
+it("keeps a package's step whose checks throw an incomplete step the owner can still change", async () => {
+  const canvas = await (await owner.post('/api/canvases', { name: 'Throwing checks' })).json()
+  const step = { id: 'mark', type: 'fixture', canvasId: canvas.id, label: 'flaky' }
+
+  /* a schema that throws refuses the save with why, not a 500 */
+  const refused = await owner.post('/api/automations', {
+    name: 'Fixture',
+    steps: [{ ...step, label: 'schema throws' }],
+  })
+  expect(refused.status).toBe(400)
+  expect((await refused.json()).error).toBe('fixture step could not be checked: the fixture schema broke')
+
+  /* an `incomplete` that throws reads as an incomplete step: off the schedule, a run says why */
+  await owner.post('/api/integrations/fixture/incomplete-throws', { on: true })
+  try {
+    const saved = await owner.post('/api/automations', { name: 'Flaky', steps: [step] })
+    expect(saved.status).toBe(200)
+    const created = await saved.json()
+    expect(created.nextRunAt).toBeNull()
+    const why = 'The fixture integration could not check this step: the fixture cannot judge this step'
+    expect(await (await owner.post(`/api/automations/${created.id}/run`)).json()).toMatchObject({
+      status: 'failed',
+      error: why,
+    })
+    expect((await owner.get('/api/automations')).status).toBe(200)
+
+    /* and its owner can still rename, pause, edit and delete it */
+    expect((await owner.patch(`/api/automations/${created.id}`, { name: 'Renamed' })).status).toBe(200)
+    expect((await owner.patch(`/api/automations/${created.id}`, { enabled: false })).status).toBe(200)
+    expect(
+      (await owner.patch(`/api/automations/${created.id}`, { steps: [{ ...step, label: 'Hand off' }] })).status,
+    ).toBe(200)
+    expect((await owner.delete(`/api/automations/${created.id}`)).status).toBe(200)
+  } finally {
+    await owner.post('/api/integrations/fixture/incomplete-throws', { on: false })
+  }
+})
+
+it('fires every due automation, past one whose step checks throw', async () => {
+  const canvas = await (await owner.post('/api/canvases', { name: 'Due' })).json()
+  const flaky = await (
+    await owner.post('/api/automations', {
+      name: 'Flaky first',
+      steps: [{ id: 'mark', type: 'fixture', canvasId: canvas.id, label: 'flaky' }],
+    })
+  ).json()
+  const steady = await (
+    await owner.post('/api/automations', {
+      name: 'Steady second',
+      steps: [{ id: 'mark', type: 'fixture', canvasId: canvas.id, label: 'Hand off' }],
+    })
+  ).json()
+  expect(flaky.nextRunAt).not.toBeNull()
+  expect(steady.nextRunAt).not.toBeNull()
+  await owner.post('/api/integrations/fixture/incomplete-throws', { on: true })
+  try {
+    const tick = await fetch(`${server.base}/test/automations/tick`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ now: Math.max(flaky.nextRunAt, steady.nextRunAt) }),
+    })
+    expect(tick.status).toBe(200)
+    await expect
+      .poll(async () => await (await owner.get(`/api/automations/${steady.id}/runs`)).json())
+      .toEqual([expect.objectContaining({ status: 'ok', summary: 'Fixture ran “Hand off”' })])
+  } finally {
+    await owner.post('/api/integrations/fixture/incomplete-throws', { on: false })
+  }
+})
+
+it("fails a package's step that runs past DOOP_INTEGRATIONS_ACTION_MS, and the run ends", async () => {
+  const canvas = await (await owner.post('/api/canvases', { name: 'Slow step' })).json()
+  const created = await (
+    await owner.post('/api/automations', {
+      name: 'Slow',
+      steps: [{ id: 'mark', type: 'fixture', canvasId: canvas.id, label: 'slow' }],
+    })
+  ).json()
+  expect(await (await owner.post(`/api/automations/${created.id}/run`)).json()).toMatchObject({
+    status: 'failed',
+    error:
+      'The fixture step took longer than 500 ms. It may still finish: check its destination before running it again.',
+  })
+
+  /* a timed-out step that later attempts a Doop canvas write is refused by the write guard */
+  const late = await (
+    await owner.post('/api/automations', {
+      name: 'Slow write',
+      steps: [{ id: 'mark', type: 'fixture', canvasId: canvas.id, label: 'slow-write' }],
+    })
+  ).json()
+  expect(await (await owner.post(`/api/automations/${late.id}/run`)).json()).toMatchObject({
+    status: 'failed',
+  })
+  await new Promise((resolve) => setTimeout(resolve, 350))
+  const after = (await (await owner.get(`/api/canvases/${canvas.id}`)).json()) as { frames: { name: string }[] }
+  expect(after.frames.some((f) => f.name === 'LateFrame')).toBe(false)
 })

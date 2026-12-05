@@ -5,13 +5,20 @@
    frame's grips scale them all. ⇧⌘G splits such a group back into shapes,
    the frame keeping the frontmost one. Each is one undo step. */
 import type { Frame } from '../../shared/types'
+import type { ElementCopyClaim, ElementCopyEntry } from '../../shared/frameCopy'
 import { stackOf, sortByStack } from '../../shared/frameStack'
 import { api, ApiError, errorMessage } from './api'
 import { currentPageCanvas } from './pages'
 import { useStore } from './store'
 import { dropEntry, keepShell, noteSaved, recordShellRewrite, trackSave, type HistoryEntry } from './history'
-import { buildLayerTree, elementHtml, placeElement, setElementsHidden, type LayerNode } from './layers'
-import { isStackLocked, standaloneDocument, standaloneSelector } from './layerEdits'
+import { buildLayerTree, elementHtml, elementIdsIn, placeElement, setElementsHidden, type LayerNode } from './layers'
+import {
+  elementCopyClaimOf,
+  isStackLocked,
+  restoreMovedElements,
+  standaloneDocument,
+  standaloneSelector,
+} from './layerEdits'
 import { carriedCss, newScope, renameInCss, scopeMarkup, withCarriedCss } from './styleCarry'
 import { DOOP_ATTR } from '../../shared/doopAttrs'
 
@@ -139,6 +146,7 @@ export function groupCanvasShapes(shapes: Frame[], name: string): boolean {
   const groupPath = buildLayerTree(html)[0]?.selector
   if (!groupPath) return false
   const scopes = new Map<string, string>()
+  const movedEntries: ElementCopyEntry[] = []
   /* front to back: each goes in first, so the stack ends back to front */
   for (const shape of [...shapes].reverse()) {
     const found = shapeOf(shape)
@@ -163,6 +171,9 @@ export function groupCanvasShapes(shapes: Frame[], name: string): boolean {
       notice(`Couldn’t group “${shape.name}”`)
       return false
     }
+    if (shape.id !== host.id) {
+      for (const c of moved.copiedIds ?? []) movedEntries.push({ fromFrameId: shape.id, ...c })
+    }
     /* each shape's own CSS in its own sheet, renamed with any id it had to
        give up, so two shapes' rules or animations of one name stay apart */
     const css = renameInCss(carriedCss(shape.html, found.node.selector, scope), moved.renamed)
@@ -182,14 +193,20 @@ export function groupCanvasShapes(shapes: Frame[], name: string): boolean {
     height: Math.round(box.height),
     hidden: false,
   }
+  const copiedElements = elementCopyClaimOf('move', movedEntries)
   const store = useStore.getState()
   const hostAfter = { ...host, ...patch }
   store.patchFrameLocal(host.id, patch)
   for (const f of others) store.removeFrame(f.id)
   store.select(host.id)
   store.setSelectedElement({ frameId: host.id, selector: groupPath })
-  const entry = recordShellRewrite({ before: host, after: hostAfter }, [], others)
-  trackSave(saveGroup(host, patch, others, scopes, entry))
+  const entry = recordShellRewrite(
+    { before: host, after: hostAfter },
+    [],
+    others,
+    movedEntries.map((m) => ({ ...m, toFrameId: host.id })),
+  )
+  trackSave(saveGroup(host, patch, others, scopes, entry, copiedElements))
   return true
 }
 
@@ -203,10 +220,11 @@ async function saveGroup(
   others: Frame[],
   scopes: Map<string, string>,
   entry: ReturnType<typeof recordShellRewrite>,
+  copiedElements?: ElementCopyClaim,
 ) {
   let saved: Frame
   try {
-    saved = await api.updateFrame(host.id, patch, host.updatedAt)
+    saved = await api.updateFrame(host.id, copiedElements ? { ...patch, copiedElements } : patch, host.updatedAt)
     noteSaved(entry, saved)
   } catch (err) {
     dropEntry(entry)
@@ -225,6 +243,14 @@ async function saveGroup(
     } catch (err) {
       const remote = err instanceof ApiError && err.status === 409 ? (err.body.frame as Frame | undefined) : undefined
       useStore.getState().upsertFrame(remote?.id === f.id ? remote : f)
+      if (copiedElements) {
+        await restoreMovedElements(
+          f.id,
+          copiedElements.elements
+            .filter((m) => m.fromFrameId === f.id)
+            .map((m) => ({ fromFrameId: host.id, fromElementId: m.toElementId, toElementId: m.fromElementId })),
+        )
+      }
       html = withoutScope(html, scopes.get(f.id))
       try {
         saved = await api.updateFrame(host.id, { html }, saved.updatedAt)
@@ -324,16 +350,18 @@ export function shapesInside(
  *  shape's element placed in the body by pixels where it showed — its own
  *  box inside its shell, moved by where the shell sat — under its own
  *  scope, its CSS carried like a group's. `scopes` maps each shell's id to
- *  that scope, for `withoutScope` when a shell has to stay. */
+ *  that scope, for `withoutScope` when a shell has to stay, and `movedEntries`
+ *  records the stamped element id pairs moving from each shell. */
 export function framedShapesDocument(
   frameHtml: string,
   box: Box,
   shapes: Frame[],
-): { html: string; scopes: Map<string, string> } | null {
+): { html: string; scopes: Map<string, string>; movedEntries: ElementCopyEntry[] } | null {
   let html = frameHtml
   /* back to front: each lands after the last, so the stack ends in order */
   let after: string | null = null
   const scopes = new Map<string, string>()
+  const movedEntries: ElementCopyEntry[] = []
   for (const shape of shapes) {
     const found = shapeOf(shape)
     const scope = newScope()
@@ -358,6 +386,7 @@ export function framedShapesDocument(
       el.outerHTML,
     )
     if (!placed) return null
+    for (const c of placed.copiedIds ?? []) movedEntries.push({ fromFrameId: shape.id, ...c })
     html = withCarriedCss(
       placed.html,
       renameInCss(carriedCss(shape.html, found.node.selector, scope), placed.renamed),
@@ -366,7 +395,7 @@ export function framedShapesDocument(
     scopes.set(shape.id, scope)
     after = placed.selector
   }
-  return { html, scopes }
+  return { html, scopes, movedEntries }
 }
 
 /* the shells a drawn frame took in, deleted one by one — a save that won a
@@ -378,6 +407,7 @@ export async function saveWrappedShells(
   shells: Frame[],
   scopes: Map<string, string>,
   entry: HistoryEntry | null,
+  movedEntries?: readonly ElementCopyEntry[],
 ): Promise<void> {
   let html = frame.html
   let saved = frame
@@ -387,6 +417,14 @@ export async function saveWrappedShells(
     } catch (err) {
       const remote = err instanceof ApiError && err.status === 409 ? (err.body.frame as Frame | undefined) : undefined
       useStore.getState().upsertFrame(remote?.id === f.id ? remote : f)
+      if (movedEntries?.length) {
+        await restoreMovedElements(
+          f.id,
+          movedEntries
+            .filter((m) => m.fromFrameId === f.id)
+            .map((m) => ({ fromFrameId: frame.id, fromElementId: m.toElementId, toElementId: m.fromElementId })),
+        )
+      }
       html = withoutScope(html, scopes.get(f.id))
       try {
         saved = await api.updateFrame(frame.id, { html }, saved.updatedAt)
@@ -519,6 +557,10 @@ async function splitGroup(host: Frame): Promise<boolean> {
     rest.map((part, i) => {
       const html = shellOf(part)
       if (!html) return Promise.reject(new Error('empty'))
+      const copiedElements = elementCopyClaimOf(
+        'move',
+        elementIdsIn(html).map((id) => ({ fromFrameId: host.id, fromElementId: id, toElementId: id })),
+      )
       return api.createFrame(host.canvasId, {
         name: part.name,
         pageId: host.pageId,
@@ -529,17 +571,26 @@ async function splitGroup(host: Frame): Promise<boolean> {
         hidden: part.hidden,
         html,
         z: lo + ((hi - lo) * (i + 1)) / (rest.length + 1),
+        ...(copiedElements ? { copiedElements } : {}),
       })
     }),
   )
   const created = results.flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []))
   const live = useStore.getState().canvas?.frames.find((f) => f.id === host.id)
   const html = shellOf(front)
+  const reverseCreated = () =>
+    created.flatMap((f) =>
+      elementIdsIn(f.html).map((id) => ({ fromFrameId: f.id, fromElementId: id, toElementId: id })),
+    )
   if (created.length !== rest.length || !html || live?.html !== started.html || live.updatedAt !== started.updatedAt) {
     notice(
       created.length !== rest.length ? 'Couldn’t ungroup the shapes' : 'The group changed meanwhile; it stays as it is',
     )
-    for (const f of created) trackSave(api.deleteFrame(f.id, f.updatedAt).catch(() => undefined))
+    trackSave(
+      restoreMovedElements(host.id, reverseCreated()).then(() =>
+        Promise.all(created.map((f) => api.deleteFrame(f.id, f.updatedAt).catch(() => undefined))),
+      ),
+    )
     return false
   }
   const patch: ShellPatch = {
@@ -561,21 +612,25 @@ async function splitGroup(host: Frame): Promise<boolean> {
     store.selectedIds.length === selectionAtStart.length &&
     selectionAtStart.every((id) => store.selectedIds.includes(id))
   if (unmoved) store.selectMany([...created.map((f) => f.id), host.id])
-  const entry = recordShellRewrite({ before: host, after: { ...host, ...patch } }, created, [])
+  const movedElements = created.flatMap((f) =>
+    elementIdsIn(f.html).map((id) => ({ fromFrameId: host.id, toFrameId: f.id, fromElementId: id, toElementId: id })),
+  )
+  const entry = recordShellRewrite({ before: host, after: { ...host, ...patch } }, created, [], movedElements)
   trackSave(
     api.updateFrame(host.id, patch, host.updatedAt).then(
       (saved) => noteSaved(entry, saved),
-      (err: unknown) => {
+      async (err: unknown) => {
         dropEntry(entry)
         const s = useStore.getState()
         const remote = err instanceof ApiError && err.status === 409 ? (err.body.frame as Frame | undefined) : undefined
         if (remote?.id === host.id) s.upsertFrame(remote)
         else restore(host)
-        for (const f of created) {
-          s.removeFrame(f.id)
-          trackSave(api.deleteFrame(f.id, f.updatedAt).catch(() => s.upsertFrame(f)))
-        }
+        for (const f of created) s.removeFrame(f.id)
         s.pushNotice(errorMessage(err, 'Couldn’t ungroup the shapes'))
+        await restoreMovedElements(host.id, reverseCreated())
+        await Promise.all(
+          created.map((f) => api.deleteFrame(f.id, f.updatedAt).catch(() => useStore.getState().upsertFrame(f))),
+        )
       },
     ),
   )

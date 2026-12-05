@@ -198,6 +198,12 @@ export const automations: Catalog['automations'] = {
   metaNotConfigured: 'Não configurado neste servidor — defina META_APP_ID e META_APP_SECRET.',
   disconnectTitle: 'Desconectar {name}?',
 
+  packagesTitle: 'Pacotes instalados',
+  packagesBlurb:
+    'Integrações que este servidor executa a partir da pasta de integrações. O administrador dele as instala e atualiza.',
+  packageNotLoaded: 'Não carregado',
+  packageNotInBrowser: 'Não carregado neste navegador',
+
   installFailed: 'Não foi possível instalar o Doop.',
   linearConnectFailed: 'Não foi possível conectar o Linear.',
   linearKeyReplaced: 'Chave do Linear substituída.',

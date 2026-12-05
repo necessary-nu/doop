@@ -10,6 +10,7 @@ import { captureThrottled } from './analytics.ts'
 import { getUserName, isBanned } from './auth.ts'
 import { FrameVersionConflict, runCanvasWrite } from './canvasWrites.ts'
 import { compactFrameHtml } from './componentActions.ts'
+import { WriteRefusedError } from './writeRefusal.ts'
 import { componentWriteNotes } from './componentTools.ts'
 import { composedHtml } from './frameCompose.ts'
 import { describeFeedback, mcpAgentKey } from './mcp.ts'
@@ -213,7 +214,7 @@ export function mountAgentApi(app: express.Express): void {
         if (!allowed(res, frame?.canvasId, 'view', 'frame') || !frame) return
         actions.heartbeatAgent(frame.canvasId, agentOf(res).actor)
         const headers = headersOf(frame)
-        const body = req.query.form === 'rendered' ? composedHtml(frame.canvasId, frame.html) : compactFrameHtml(frame)
+        const body = req.query.form === 'rendered' ? composedHtml(frame, frame.html) : compactFrameHtml(frame)
         return (): void => void res.set(headers).type('html').send(body)
       },
     ),
@@ -304,6 +305,7 @@ export function mountAgentApi(app: express.Express): void {
         frame: summaryOf(frame),
       })
     }
+    if (error instanceof WriteRefusedError) return fail(res, 422, 'refused', error.message)
     if ((error as { type?: string }).type === 'entity.too.large')
       return fail(res, 413, 'too_large', 'a frame’s HTML is at most 10 MB; images and fonts go up as assets')
     next(error)

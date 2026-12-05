@@ -10,11 +10,11 @@ import {
   primaryKey,
   jsonb,
   customType,
+  serial,
 } from 'drizzle-orm/pg-core'
 import { open, seal } from '../secretBox.ts'
 import type { CanvasGuide, CanvasPageInfo, FrameApproval } from '../../shared/types.ts'
 import type { AutomationRunState, AutomationTrigger, Schedule, Step } from '../../shared/automations.ts'
-import type { StorybookRunResult, StorybookSourceComponent } from '../../shared/storybookSource.ts'
 import type {
   ComponentCode,
   ComponentDef,
@@ -26,8 +26,10 @@ import type {
 /** A credential kept on a user's behalf: sealed on write and opened on read
  *  (server/secretBox.ts), so call sites see plaintext and the row does not.
  *  Never filter on one: every write seals with a fresh IV, so equal secrets
- *  store as different strings. */
-const sealedText = customType<{ data: string; driverData: string }>({
+ *  store as different strings. A column of an integration's own table is
+ *  resealed at boot only when the integration lists it in `sealedColumns`
+ *  (server/extensions.ts). */
+export const sealedText = customType<{ data: string; driverData: string }>({
   dataType: () => 'text',
   toDriver: (value) => seal(value),
   fromDriver: (value) => open(value),
@@ -253,28 +255,6 @@ export const syncKeys = pgTable(
     lastUsedAt: bigint('last_used_at', { mode: 'number' }),
   },
   (t) => [index('sync_keys_canvas_idx').on(t.canvasId), index('sync_keys_secret_idx').on(t.secret)],
-)
-
-/** A Storybook a canvas imported components from, kept so it can be synced again
- *  (.context/specs/storybook-import.md, "Sync"). One per canvas and Storybook URL; cold path,
- *  read when someone imports or syncs. */
-export const storybookSources = pgTable(
-  'storybook_sources',
-  {
-    id: text('id').primaryKey(),
-    canvasId: text('canvas_id').notNull(),
-    url: text('url').notNull(),
-    /** the components picked, and what each became */
-    components: jsonb('components').$type<StorybookSourceComponent[]>().notNull(),
-    /** tokens this source made, which a sync may update (any other token of the name is left alone) */
-    tokens: jsonb('tokens').$type<string[]>().notNull(),
-    /** the last run's outcome per component, for the import section */
-    lastResult: jsonb('last_result').$type<StorybookRunResult | null>(),
-    createdBy: text('created_by').notNull(),
-    createdAt: bigint('created_at', { mode: 'number' }).notNull(),
-    syncedAt: bigint('synced_at', { mode: 'number' }),
-  },
-  (t) => [uniqueIndex('storybook_sources_canvas_url_idx').on(t.canvasId, t.url)],
 )
 
 /** Link hotspots a synced page declares: where each same-app link sits in the
@@ -1054,105 +1034,6 @@ export const imagePrefs = pgTable('image_prefs', {
   updatedAt: bigint('updated_at', { mode: 'number' }).notNull(),
 })
 
-/** One app-actor installation per Linear workspace, billed to its installer. */
-export const linearInstallations = pgTable('linear_installations', {
-  organizationId: text('organization_id').primaryKey(),
-  userId: text('user_id').notNull().unique(),
-  appUserId: text('app_user_id').notNull(),
-  name: text('name').notNull(),
-  accessToken: sealedText('access_token').notNull(),
-  refreshToken: sealedText('refresh_token').notNull(),
-  expiresAt: bigint('expires_at', { mode: 'number' }).notNull(),
-  connectedAt: bigint('connected_at', { mode: 'number' }).notNull(),
-})
-
-export const linearOAuthStates = pgTable('linear_oauth_states', {
-  hash: text('hash').primaryKey(),
-  userId: text('user_id').notNull(),
-  verifier: text('verifier').notNull(),
-  expiresAt: bigint('expires_at', { mode: 'number' }).notNull(),
-})
-
-/** A durable inbox and result outbox. Session IDs deduplicate Linear retries. */
-export const linearSessions = pgTable(
-  'linear_sessions',
-  {
-    id: text('id').primaryKey(),
-    organizationId: text('organization_id').notNull(),
-    userId: text('user_id').notNull(),
-    issueId: text('issue_id'),
-    title: text('title').notNull(),
-    prompt: text('prompt').notNull(),
-    status: text('status').notNull().default('pending'),
-    canvasId: text('canvas_id'),
-    taskId: text('task_id'),
-    error: text('error'),
-    ackId: text('ack_id').notNull(),
-    resultId: text('result_id').notNull(),
-    nextAttemptAt: bigint('next_attempt_at', { mode: 'number' }).notNull().default(0),
-    linked: boolean('linked').notNull().default(false),
-    acknowledged: boolean('acknowledged').notNull().default(false),
-    reported: boolean('reported').notNull().default(false),
-    createdAt: bigint('created_at', { mode: 'number' }).notNull(),
-    updatedAt: bigint('updated_at', { mode: 'number' }).notNull(),
-  },
-  (t) => [index('linear_sessions_status_idx').on(t.status)],
-)
-
-/** One bot installation per Slack workspace, billed to its Doop installer. */
-export const slackInstallations = pgTable('slack_installations', {
-  teamId: text('team_id').primaryKey(),
-  userId: text('user_id').notNull().unique(),
-  botUserId: text('bot_user_id').notNull(),
-  name: text('name').notNull(),
-  botToken: sealedText('bot_token').notNull(),
-  connectedAt: bigint('connected_at', { mode: 'number' }).notNull(),
-})
-
-export const slackOAuthStates = pgTable('slack_oauth_states', {
-  hash: text('hash').primaryKey(),
-  userId: text('user_id').notNull(),
-  expiresAt: bigint('expires_at', { mode: 'number' }).notNull(),
-})
-
-/** A durable inbox and result outbox, one row per Slack mention or slash
- *  command. Slack's event_id / trigger_id is the row id, so a redelivery
- *  never starts a second run. */
-export const slackSessions = pgTable(
-  'slack_sessions',
-  {
-    id: text('id').primaryKey(),
-    teamId: text('team_id').notNull(),
-    userId: text('user_id').notNull(),
-    channelId: text('channel_id').notNull(),
-    /** the thread Doop answers in; a slash command has none until Doop posts */
-    threadTs: text('thread_ts'),
-    requesterId: text('requester_id').notNull(),
-    /** slash commands only: Slack's response_url fallback when the bot is not in the channel */
-    responseUrl: text('response_url'),
-    title: text('title').notNull(),
-    prompt: text('prompt').notNull(),
-    status: text('status').notNull().default('pending'),
-    canvasId: text('canvas_id'),
-    taskId: text('task_id'),
-    /** a follow-up mention in a thread Doop already designed for: reuse that canvas */
-    followUp: boolean('follow_up').notNull().default(false),
-    error: text('error'),
-    /** ts of the "Doop is on it" message, updated in place with the canvas link */
-    ackTs: text('ack_ts'),
-    nextAttemptAt: bigint('next_attempt_at', { mode: 'number' }).notNull().default(0),
-    acknowledged: boolean('acknowledged').notNull().default(false),
-    linked: boolean('linked').notNull().default(false),
-    reported: boolean('reported').notNull().default(false),
-    createdAt: bigint('created_at', { mode: 'number' }).notNull(),
-    updatedAt: bigint('updated_at', { mode: 'number' }).notNull(),
-  },
-  (t) => [
-    index('slack_sessions_status_idx').on(t.status),
-    index('slack_sessions_thread_idx').on(t.teamId, t.channelId, t.threadTs),
-  ],
-)
-
 /** Agents' own reports about Doop: problems (report_issue, kind 'issue') and
  *  ideas or praise (share_feedback, kind 'feedback'). Read by instance admins,
  *  not shown on any canvas. */
@@ -1185,3 +1066,31 @@ export const instanceSettings = pgTable('instance_settings', {
   updatedAt: bigint('updated_at', { mode: 'number' }).notNull(),
   updatedBy: text('updated_by'),
 })
+
+/** Every integration package that has loaded on this instance (server/integrationAbsence.ts), with the
+ *  hooks it had when it last did: what is kept for it while it is not loaded (a deletion it would have
+ *  been told of, its sealed columns not resealed) waits here until it loads again. */
+export const integrationPackages = pgTable('integration_packages', {
+  id: text('id').primaryKey(),
+  onUserDeleted: boolean('on_user_deleted').notNull(),
+  onCanvasDeleted: boolean('on_canvas_deleted').notNull(),
+  sealedColumns: boolean('sealed_columns').notNull(),
+  /** a boot resealed credentials while it was not loaded, so its own may still be under a rotated-out key */
+  resealPending: boolean('reseal_pending').notNull().default(false),
+  firstLoadedAt: bigint('first_loaded_at', { mode: 'number' }).notNull(),
+  lastLoadedAt: bigint('last_loaded_at', { mode: 'number' }).notNull(),
+})
+
+/** A deletion an integration package was not loaded to hear of: an account (`onUserDeleted`) or a canvas
+ *  (`onCanvasDeleted`), told to it in `seq` order when it loads again. */
+export const integrationMissedDeletions = pgTable(
+  'integration_missed_deletions',
+  {
+    seq: serial('seq').primaryKey(),
+    packageId: text('package_id').notNull(),
+    kind: text('kind').$type<'user' | 'canvas'>().notNull(),
+    subjectId: text('subject_id').notNull(),
+    at: bigint('at', { mode: 'number' }).notNull(),
+  },
+  (t) => [index('integration_missed_deletions_package_idx').on(t.packageId, t.seq)],
+)

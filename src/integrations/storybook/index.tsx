@@ -30,13 +30,14 @@ function StorybookSettingsCard(_props: SettingsCardProps) {
 
 /** Everything the pages need to know about the Storybook import — its one line in
  *  `src/integrations/index.tsx` mounts all of it. Spec: .context/specs/storybook-import.md. */
-export const storybookIntegration: ClientIntegration = {
+export const storybookIntegration = {
   id: 'storybook',
-  name: 'Storybook',
+  /* a brand's name, the same in every language */
+  name: () => 'Storybook',
   Tile: StorybookTile,
   importSource: {
-    title: 'Storybook',
-    blurb: 'Your real components, kept in sync.',
+    title: () => 'Storybook',
+    blurb: 'panels.importStorybookBlurb',
     icon: <AppIcon brand="storybook" />,
   },
   disconnectCopy: 'automations.disconnect',
@@ -45,4 +46,4 @@ export const storybookIntegration: ClientIntegration = {
   disconnect: () => Promise.reject(new Error('Storybook has nothing to disconnect')),
   SettingsCard: StorybookSettingsCard,
   ImportSection: StorybookImportSection,
-}
+} satisfies ClientIntegration

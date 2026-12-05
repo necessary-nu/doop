@@ -3,7 +3,8 @@ import { useStore } from '../lib/store'
 import { isDrawingTool } from '../lib/tools'
 import { useIsMobile } from '../hooks/use-mobile'
 import { ALT_KEY, MOD_KEY } from '../lib/keys'
-import { parseZoomPercent } from '../lib/viewOptions'
+import { markersShown, parseZoomPercent } from '../lib/viewOptions'
+import { clientIntegrations, integrationName } from '../integrations'
 import { cn } from '../lib/utils'
 import { MenuHint } from './ui/menu'
 import {
@@ -49,6 +50,7 @@ export function ZoomControls({
   const toggleRulers = useStore((s) => s.toggleRulers)
   const viewOptions = useStore((s) => s.viewOptions)
   const toggleViewOption = useStore((s) => s.toggleViewOption)
+  const toggleMarkers = useStore((s) => s.toggleMarkers)
   const [open, setOpen] = useState(false)
   /* the typed level, seeded with the current one each time the menu opens */
   const [draft, setDraft] = useState('')
@@ -154,6 +156,16 @@ export function ZoomControls({
             {viewOptions.comments ? t('canvas.hideComments') : t('canvas.showComments')}
             {hint('⇧C')}
           </DropdownMenuItem>
+          {clientIntegrations().map(
+            (integration) =>
+              integration.useMarkers && (
+                <DropdownMenuItem key={integration.id} onSelect={() => toggleMarkers(integration.id)}>
+                  {markersShown(viewOptions, integration.id)
+                    ? t('canvas.hideMarkers', { name: integrationName(integration, t) })
+                    : t('canvas.showMarkers', { name: integrationName(integration, t) })}
+                </DropdownMenuItem>
+              ),
+          )}
         </DropdownMenuContent>
       </DropdownMenu>
       <ToolbarButton aria-label={t('canvas.zoomIn')} onClick={onZoomIn}>

@@ -326,6 +326,8 @@ describe.skipIf(!findBrowserPath())('frame rotate zones', () => {
     /* the copy takes the drag's travel and keeps the rotation and size; the
        original never moves: no PATCH for it at all */
     expect(copies[before]).toMatchObject({ rotation: 30, x: 120, y: 100, width: 600, height: 500 })
+    /* made from the original, for the integrations that keep data per frame */
+    expect(copies[before]).toMatchObject({ copiedFrom: { frameId: 'f', reason: 'frame' } })
     expect(saves).toBe(patches)
     expect(saved).toMatchObject({ x: 40, y: 60 })
     /* the original is put back at its origin once the copy is in */

@@ -3,7 +3,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import { and, eq, gt, lt } from 'drizzle-orm'
 import { z } from 'zod'
 import { db } from '../db/index.ts'
-import { linearInstallations, linearOAuthStates } from '../db/schema.ts'
+import { linearInstallations, linearOAuthStates } from './schema.ts'
 import { LinearError, linearQuery } from './client.ts'
 export const publicOrigin = () => env.BETTER_AUTH_URL
 const redirectUri = () => `${publicOrigin()}/api/integrations/linear/callback`
@@ -120,6 +120,11 @@ export async function finishInstall(userId: string, state: string, code: string)
 export async function getInstallation(userId: string) {
   const [row] = await db.select().from(linearInstallations).where(eq(linearInstallations.userId, userId))
   return row
+}
+
+/** The installs this person started and never finished. */
+export async function dropOAuthStates(userId: string) {
+  await db.delete(linearOAuthStates).where(eq(linearOAuthStates.userId, userId))
 }
 
 /** Serialize refresh-token rotation across workers using a database row lock. */

@@ -1,0 +1,8 @@
+{
+  "id": "slow-migration",
+  "name": "Slow migration",
+  "version": "1.0.0",
+  "apiVersion": "0.17.0",
+  "server": "server.js",
+  "migrations": "migrations"
+}

@@ -4,7 +4,9 @@
 
 - TypeScript 7.0 (strict mode) - primary language across `server/`, `src/`, and `shared/`. The
   `typescript` package is the native (Go) compiler: `bun run typecheck` runs its `tsc`, editors use
-  its language server, and it has no JavaScript compiler API for tools to import.
+  its language server, and it has no JavaScript compiler API for tools to import. A tool that needs the
+  compiler's trees or checker (the integration API types pack) uses its API, `typescript/unstable/sync`, which
+  runs the compiler in a process of its own.
 - Node.js 26 LTS - runtime, pinned in `.node-version` (and `engines`, the Dockerfiles, CI and the
   self-hosted runner image). Node runs the server's TypeScript itself by stripping types, with no
   build step or loader: `node --watch server/index.ts` in dev, `NODE_ENV=production node
@@ -34,7 +36,9 @@ server/index.ts` in prod. `erasableSyntaxOnly` and `verbatimModuleSyntax` in tsc
   commenter just edited the frame. Every annotation writer (stamps, token and theme renames,
   component markup written out again) files it so.
   A positional path that does not resolve in the saved HTML (a script-made element, a frame
-  mid-stream) is refused, and a comment falls back to the frame at its point. The frame runtime's
+  mid-stream) is refused, and a comment falls back to the frame at its point; so is a stamp whose excerpt of the
+  live element (`like`) describes neither the stored element nor that element as the integration packages compose
+  the frame (`stampElementId`'s `composed`). The frame runtime's
   probe reports an existing id as `elementId`; its positional `cssPath` is now only the editor's
   internal selection language.
 - Element links use `/c/<canvasId>?frame=<frameId>&element=<data-doop-id>` (no selector form,
@@ -544,12 +548,12 @@ server/index.ts` in prod. `erasableSyntaxOnly` and `verbatimModuleSyntax` in tsc
 - Shared tool shapes (`server/agentToolShapes.ts`): every tool both MCP agents and the resident call takes its
   parameters from one zod shape, there or beside its handler (`COMPONENT_TOOLS`). `server/mcp.ts` registers it with
   its call context (`canvas_id`, `agent_name`); the resident keeps each one in `SHARED_PARAMETERS` (`server/resident.ts`, typed so a
-  shared tool cannot be left out) and sends it as JSON Schema (`jsonSchemaOf`: zod's `z.toJSONSchema`, draft 7, input side, which is how the MCP SDK converts a zod 4 shape), with
+  shared tool cannot be left out) and sends it as JSON Schema (`jsonSchemaOf` in `agentToolShapes.ts`: zod's `z.toJSONSchema`, draft 7, input side, which is how the MCP SDK converts a zod 4 shape), with
   its own wording for a parameter its run reads differently (a page from its page
   list, the comment named in its request), `required` for what a run must pass, `omit` for a file on the agent's
   own machine and `extend` for run state (`awaiting_answer`, `as_reference`). Tool descriptions stay with each
   surface. A resident call is checked against that same zod before its handler runs, as an MCP call is
-  (`checkedInput`): a wrong type, a missing parameter or a value past its bound is refused with what is wrong, and
+  (`checkedInput`, through `checkedCall` in `agentToolShapes.ts`, which an integration's tools go through too): a wrong type, a missing parameter or a value past its bound is refused with what is wrong, and
   the handler gets the checked input (text trimmed, defaults filled in). Unlike MCP, null for an optional parameter
   counts as not given, a tool's old parameter names are read as the new ones (`OLD_SPELLINGS`: `find`/`replace`,
   `page_id`), and parameters it does not list are kept. The resident-only tools with a hand-written schema are not
@@ -656,6 +660,128 @@ server/index.ts` in prod. `erasableSyntaxOnly` and `verbatimModuleSyntax` in tsc
   `storybookKit.test.ts`, `storybookCaptureBrowser.test.ts` (fixture `tests/fixtures/iframe.html`),
   `storybookImport.test.ts`, `storybookImportHttp.test.ts`, `storybookCli.test.ts`, and the opt-in
   `storybookLive.test.ts` (`STORYBOOK_LIVE_URL`).
+- Integration packages (`.context/specs/integration-packages.md`): integrations a self-hosting operator installs,
+  prebuilt and trusted, loaded at boot into the registries Linear, Slack and Storybook use (`ServerExtension` in
+  `server/extensions.ts`, `ClientIntegration` in `src/integrations/index.tsx`); the core names no integration
+  (a lint rule in `scripts/lint-import-boundaries.mjs` keeps it off the built-ins' folders and tables). A package
+  is a folder in `DOOP_INTEGRATIONS_DIR` (`manifest.json`, checked by `shared/integrationManifest.ts`, its
+  `apiVersion` the Doop it was built for, loaded as a caret range on Doop's own version, `INTEGRATION_API_VERSION`:
+  that Doop or newer, the same minor while 0.x; `server.js`,
+  a factory handed `IntegrationServerApi` from `server/integrationApi.ts`; `client.js`; `client.css`; drizzle-kit
+  `migrations/` run under `__integration_<id>` in one transaction that refuses a table made or dropped outside the
+  package's `<id>__` prefix, under a Postgres advisory lock so a deploy's overlapping processes do not race,
+  `server/integrationMigrations.ts`; the opt-in `integrationMigrationLock.server.test.ts` needs
+  `DOOP_TEST_POSTGRES_URL`). Doop runs one process per database, and packages rely on it (the spec's One process). `loadIntegrationPackages` (`server/integrationLoader.ts`) runs
+  right after `initDb()`, skips and logs a package that fails any step, and `mountIntegrationRoutes` mounts the
+  connect routes after it. The browser gets packages through an import map `server/pageHtml.ts` writes into every
+  page (`react`, `react/jsx-runtime`, `react-dom`, `@doop-design/integration-api` to entry chunks of the app's own
+  build, `src/integrationApi/`, whose React shims `vitePlugin.ts` writes since React is CommonJS); `src/main.tsx`
+  imports each `client.js` before mounting and registers it (`registerIntegration`, `clientIntegrations()`).
+  A package missing for a boot or more is told, when it loads again and before the server listens, of the accounts
+  and canvases deleted meanwhile (`server/integrationAbsence.ts`: `integration_packages` and
+  `integration_missed_deletions`, migration 0068), and its sealed columns are resealed if a boot resealed without it.
+  Hooks beyond the built-ins' (lifecycle `onCanvasDeleted` / `onUserDeleted` / `sealedColumns`; room `initData`,
+  bounded by `DOOP_INTEGRATIONS_HOOK_MS` as the factory is, and `broadcast`; `compose` with `loadPages` / `evictPages` (a render made
+  while a `loadPages` failed or ran past its bound is never current, and its late answer retires the frames' renders,
+  `store.onLatePageData`) and
+  `onFrameWritten`; open automation steps) and the editor's slots (actions namespaced `<id>:<action>`, element,
+  frame and page menus and sections, Layers badges and tab, the canvas bar, element markers, each in an
+  `ErrorBoundary`, `src/components/IntegrationSlots.tsx`, `FrameMarkers.tsx`; an element's menu, section and badge
+  are given its `data-doop-id` as `elementId` beside its `selector`, never stamping one; a package's labels, its
+  Layers tab's included, are a catalog key or `(t) => string`, `IntegrationText`) are listed in the spec. A
+  package's `compose.apply` changes what a frame shows wherever it is composed, server renders included (stamped with
+  the keys its `renderKeys` names, the frame's id by default, which `doop.bumpRender` retires), without
+  writing the frame (text, attributes and the head only: a part that adds, removes or reorders the body's
+  elements is left out of that document, `bodyElements` in `shared/htmlTokens.ts`), and its `strip` takes that out
+  again on every save (`frameSource(html, frameId)` in the browser; on the server `withoutIntegrations`, first in
+  `prepareWrite`, so no component revision, instance override, font face or hosted icon is made of it, for every
+  package the writer did not compose itself; a stored source is never stripped; a `strip` that fails refuses the
+  write, 422 over REST, a notice in the browser, rather than store the part). A browser names the packages whose part it composes (the join's `composesIntegrations`, the
+  `x-doop-composes-integrations` header, from `src/lib/frameCompose.ts`), and the server composes in the part of
+  every other one before it sends a frame (`frameForClient` in `server/legacyFrames.ts`): one whose client failed
+  to load or has no `compose`, one whose room data (`initData`) could not be read as it joined (`init`'s
+  `integrationsComposed`, after which the browser neither composes nor names it), and every one for a signed-out
+  guest, who gets no package data; `doop.restyle`
+  reaches those browsers too. Only a frame the room sends cut off part way (a playback's revealed part, a stream's
+  chunks, `isPartialDocument`) goes without the packages' parts; when a playback or stream ends
+  (`tellSettledFramesTo`) those clients get the whole frame composed, a restyle held back meanwhile included. The
+  client API does not hand over the editor's store: a package reads the open canvas
+  through hooks and getters the API keeps (`src/integrationApi/canvas.ts`: the canvas, its pages and the page in
+  view, frame metadata, `frameHtmlReady` / `getFrameHtml` / `loadFramePages` since frame HTML loads per page, the
+  selection with each picked element's `elementId`, `canEdit`, `openLayersTab`), and draws a settings card with
+  `IntegrationCard` and `DisconnectButton`. Its `beginIntegrationEdit` binds a package's history step to the canvas,
+  and the history, open when its change began (`record` files nothing in another), hands its undo and redo the
+  frame's current id (`current(frameId)`, after an undone deletion) and takes `coalesce: { integration, key }`, which
+  extends the step before within the editor's typing window rather than making one, for a package's own typing run, and its
+  `…FetchResponse` requests answer a package route's `Response` unread (a file), with the editor's headers
+  (`composesHeaders()`). The frame
+  runtime answers `doop:overflow` (`measureOverflow`) for text running past its box, and `onFrameShown` says when a
+  frame's runtime shows a new document (a post acknowledged, its data's change included, or an edit made in it), so
+  a package measures then rather than on timers. `doop.ensureElementIds`
+  stamps many elements of a frame in one annotation write (the `stamp-element-ids` command, the comment backfill's
+  too) and, like `ensureElementId`, answers only once the frame carrying the ids is stored. A package's
+  `htmlFreeCanvasRoutes` (`[method, RegExp]` below its mount) are spared the REST middleware's canvas load, as
+  `HTML_FREE_CANVAS_ROUTES` are; handlers can load and hold just the frames they target via
+  `doop.withFrames(canvasId, frameIds, work)` (`store.withFrames`) without loading the rest of the canvas.
+  `onFramesCopied({ reason, frames: [{ from, to }] })` says which frame a new one was
+  made from, before `onFrameWritten` tells of it: a duplicated page or canvas (`page`, `canvas`, `community`; element
+  ids kept, `copiedFrom` from `store.duplicatePage` / `store.duplicateCanvas`, a canvas copy's frames now told to
+  `onFrameWritten` by `actions.duplicateCanvas`), a frame duplicated (⌘D, ⌥-drag) or pasted (`frame`) and one brought back by undo
+  or redo (`restore`), for which the editor sends `copiedFrom` on the create (`shared/frameCopy.ts`) and the server
+  checks it (`actions.copySource`: a frame the person may read, or one deleted from that canvas, kept in an
+  in-memory ledger of recent deletions and claimed once). `onElementsCopied({ reason, elements: [{ from, to }] })`
+  similarly reports stamped elements duplicated (`duplicate`), pasted (`paste`) or moved across frames (`move`):
+  `PATCH /api/frames/:id` and `POST /api/canvases/:id/frames` accept `copiedElements` (`ElementCopyClaim` in
+  `shared/frameCopy.ts`), verified by `actions.elementCopySources` (live readable source frame, valid `isElementId`s,
+  and `toElementId` present in the written frame's stored HTML) before queueing the notice strictly ahead of
+  `onFrameWritten`. `onFramesCopied`, `onElementsCopied`, `onFrameWritten` and `onCanvasDeleted`
+  are notices (`queueNotice` in `server/integrationHooks.ts`): each extension hears them in commit order, one at a
+  time, each awaited up to `DOOP_INTEGRATIONS_HOOK_MS` before the next, so rows a package copies on hearing of a
+  copy are there when it hears of the copy written; each waits first for what it tells of to be in the database
+  (`persist.frameStored` past the 400 ms debounce, `frameDeleted`, the canvas's rows), so a crash between a commit and
+  its row leaves no package row ahead of the stored frame; shutdown and `/test/settle-writes` wait for them. An extension's MCP
+  tools (`registerMcpTools`) are captured, not handed the real server (typed `IntegrationToolRegistry`, the recorder's
+  shape: `registerTool` with zod-4 schemas, a title and the three hints): its registration runs against a recorder
+  that keeps each `registerTool` and refuses anything else (`server/integrationTools.ts`), once per MCP request and
+  once per Doop Agent run with that use's helpers, since the callbacks close over who is calling. A package is
+  refused at load when its registration throws or a tool lacks a title or one of `readOnlyHint` / `destructiveHint`
+  / `openWorldHint`, takes a schema not of `doop.zod` (zod 4) or one JSON Schema cannot say, or a name that does not
+  start with its id and an underscore (`fixture_note`; built-ins keep theirs, `isBuiltIn`); a name Doop
+  (`doopMcpToolNames()`, `RESIDENT_TOOL_NAMES`) or a built-in has leaves that tool alone out, logged, so a newer Doop
+  never disables a package; built-ins are held to the same rules in `mcp-tools.test.ts`. Every rule is checked again
+  on each capture (`integrationTools`): a tool that breaks one there (one registered only for some callers) is left
+  out and logged once, and the request or run goes on with the rest. An `outputSchema` is held to the input's rules
+  (`resultsOf`), each tool is registered on a request's server on its own (`registerEachTool`: one the SDK refuses is
+  left out, not the request), and a call's `structuredContent` is checked against it inside the call's operation
+  (`callIntegrationTool`), so a mismatch undoes what the call wrote instead of answering an error after a commit.
+  Every integration tool call waits first for component changes queued on the canvases it names, as Doop's reads do
+  (`settleCanvasesForRead`), then has `DOOP_INTEGRATIONS_TOOL_MS` (60 s) to answer and is stopped sooner by an MCP
+  cancellation, the run's stop or its harness closing (`LocalHarnessRequest.execute`'s `closing`): answered as
+  failed, its writes undone, its canvases let go and its `extra.signal` aborted. The Doop Agent gets every
+  extension's tools on every path (API transports, the desktop and Gemini harnesses, which list their titles and
+  annotations): JSON Schema from the zod less `agent_name`, `canvas_id` optional for its own canvas, each call
+  checked against the zod first (`checkedCall`) and run for the person who asked (else the payer), viewing any
+  canvas they can view and writing only its own (`server/residentIntegrationTools.ts`); a success on a tool not
+  marked read-only is delivered work, a frame it wrote itself needs a look (told by its own writes,
+  `tracingFrameWrites`, never by a version another writer moved meanwhile; a read-only tool's never), and the guide
+  lines join the system prompt.
+  Tests: the `integration*.test.ts(x)` files around the fixture package `tests/fixtures/integrations/fixture/`,
+  `builtinIntegrationHooks.server.test.ts`, `automationStepEditor.test.tsx`, `integrationsPage.test.tsx`,
+  `residentIntegrationTools.test.ts`.
+- Integration API types (`scripts/pack-integration-api.mjs`, `integration-api/`): the npm package
+  `@doop-design/integration-api`, declarations only, generated each pack by TypeScript 7 (its `tsc` writes them,
+  and the shaking and the check read them through `typescript/unstable/sync`) from the sources the entry points
+  reach (the client API, `./server` with `IntegrationServerApi`, `ServerExtension` and
+  `IntegrationFactory`, `./manifest` and `./manifest.schema.json`), shaken to the statements those entry points
+  need, laid out under `types/` as in Doop and type-checked with no Doop sources around; every package that check
+  reads becomes a dependency at Doop's version, `react` and `@types/react` peers. `db` is handed over without
+  Doop's schema (`IntegrationDb`), so the package declares none of Doop's tables. Every source file reached must
+  be able to have declarations written (an exported function whose inferred type names a module it cannot reach
+  needs its return type written out). It is published at Doop's own version on Doop's release tags, the pack writing
+  the root version in. Released as in [RELEASE.md](RELEASE.md#integration-api-types-npm). Tests:
+  `integrationApiPack.test.ts` (a sample package type-checked against the packed folder with the README's tsconfig,
+  every file the program reads, mistakes included; without its `skipLibCheck`, only drizzle-orm's own declarations
+  fail: its column types import every SQL dialect, `mysql2` included, so nothing narrower than `pg-core` helps).
 - Custom fonts (`shared/fonts.ts`, `server/fonts.ts`, `server/fontFile.ts`): font libraries, one
   per workspace (used on its canvases) and one per person (used on their personal canvases),
   managed in Settings → Fonts and Workspace → Fonts (`FontLibrary.tsx`, strings in the `fonts`
@@ -789,14 +915,21 @@ themes, components })` puts them in (component blocks at the end of the head, to
   `tests/editFrameHtmlBalance.test.ts`).
   `asset_refs` are projected from the composed document (`persist.viewAssetsThrough`), so an asset
   a component's stylesheet names counts, as of the frame's own last write. The browser composes too: its join says `composesFrames` and its REST
-  requests carry `x-doop-composes-frames`, so it is sent sources; the store keeps sources
+  requests carry `x-doop-composes-frames`, so it is sent sources (with the parts of the integration packages it
+  does not compose, see Integration packages); the store keeps sources
   (`asSource`), `FrameView`, the prototype player and the drag preview post
   `useComposedFrame` / `composeFrame` output, re-posted when the tokens or a used component's
   rules change (no `frame:updated` involved), and what the runtime serializes back is stripped
-  before the store, undo history or `api.updateFrame` see it. Every other client
+  before the store, undo history or `api.updateFrame` see it. A runtime edit whose source is the
+  stored one over again is not saved at all (`sameDocument`, `src/lib/sameDocument.ts`: both read as
+  the runtime holds a document, so its own spelling of a hand- or agent-written source does not
+  count, and without the `data-doop-text` mark it puts on any text a person types in, which keeps a
+  restructured text one layer and adds nothing where the markup did not change): no PATCH, version,
+  sign-off change or author, as for an edit inside an integration's composed part. Every other client
   (the native apps, a tab on an older bundle, a script) is sent composed frames in `init`,
-  `page:frames`, `frame:created` / `frame:updated` and REST answers (`withComposedFrames`), and a
-  `frame:updated` for each frame a `tokens` or `component` message restyled
+  `page:frames`, `frame:created` / `frame:updated` and REST answers (`withComposedFrames`), can fetch a frame's
+  uncomposed stored source via `GET /api/frames/:id/source` (`{ html, updatedAt, composed }`) when editing raw HTML,
+  and gets a `frame:updated` for each frame a `tokens` or `component` message restyled
   (`server/legacyFrames.ts`: each connection keeps a key of `composeFrame(...).shared` per frame
   it was sent; a change composes only the frames a string check says it can reach, the changed
   component's instance marker or the changed token names with their dependents, once per frame
@@ -2169,7 +2302,8 @@ data-doop-webfonts>` for the roster families the frame names and does not load i
 
 ## OSS integration scope
 
-The integration registries currently register Linear only. Canvas imports offer websites, live-app
+The integration registries register Linear, Slack and Storybook, plus whatever integration packages a self-hosted
+instance mounts. Canvas imports offer websites, live-app
 sync and GitHub repositories; frame exports offer PNG/JPG with progress feedback and desktop saving.
 Figma, Canva and PSD are deferred. Migration 0019 is reserved for the deferred Figma integration;
 the OSS journal skips it while retaining the shared migration tags and timestamps for 0020–0022.

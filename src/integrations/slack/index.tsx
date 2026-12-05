@@ -5,6 +5,7 @@ import { ApiError, req, type IntegrationsStatus } from '../../lib/api'
 import { Button } from '../../components/ui/button'
 import { Note } from '../../components/ui/note'
 import { DisconnectButton, IntegrationCard } from '../ui'
+import { slackAutomationStep } from './automationStep'
 import { BrandMark } from '@/components/ui/brand-mark'
 import { useT } from '@/lib/i18n'
 
@@ -76,12 +77,14 @@ function SlackSettingsCard({ status, busy, setBusy, requestDisconnect }: Setting
   )
 }
 
-export const slackIntegration: ClientIntegration = {
+export const slackIntegration = {
   id: 'slack',
-  name: 'Slack',
+  /* a brand's name, the same in every language */
+  name: () => 'Slack',
   Tile: SlackTile,
+  automationStep: slackAutomationStep,
   SettingsCard: SlackSettingsCard,
   isConnected: (status) => statusOf(status).connected,
   disconnect: () => req<IntegrationsStatus>('/api/integrations/slack', { method: 'DELETE' }),
   disconnectCopy: 'automations.slackDisconnectCopy',
-}
+} satisfies ClientIntegration

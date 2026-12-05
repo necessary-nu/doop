@@ -132,14 +132,23 @@ struct ConnectionChecks {
         var failNext = false
         var apiFailure: APIError?
         var createBodies: [[String: Any]] = []
+        var patchBodies: [[String: Any]] = []
         var missingRequests = 0
         defer { client.dataHandler = nil }
         client.dataHandler = { path, method, body in
             // Undo cannot overtake a request that has not finished saving.
-            precondition(!model.canUndo)
+            if method != "GET" { precondition(!model.canUndo) }
             try await Task.sleep(nanoseconds: 10_000_000)
             if failNext { failNext = false; throw URLError(.notConnectedToInternet) }
             if let failure = apiFailure { apiFailure = nil; throw failure }
+            if method == "GET", path.hasSuffix("/source") {
+                let parts = path.split(separator: "/")
+                let frameID = parts.count >= 2 ? String(parts[parts.count - 2]) : ""
+                guard let frame = frames[frameID] else { throw APIError(status: 404, message: "not found") }
+                let sourceHTML = frame["sourceHtml"] as? String ?? (frame["html"] as? String ?? "")
+                let composed = frame["sourceHtml"] != nil
+                return try JSONSerialization.data(withJSONObject: ["html": sourceHTML, "updatedAt": 1234.0, "composed": composed])
+            }
             if path.hasSuffix("/comments") {
                 return Data(#"{"id":"posted","frameId":"f1","from":"Tester","text":"Saved without a socket echo","at":30}"#.utf8)
             }
@@ -156,6 +165,7 @@ struct ConnectionChecks {
                 result["pageId"] = body?["pageId"] ?? pages[0].id
                 frames["f\(sequence)"] = result
             } else if method == "PATCH" {
+                patchBodies.append(body ?? [:])
                 guard frames[frameID] != nil else {
                     missingRequests += 1
                     throw APIError(status: 404, message: "frame not found")
@@ -203,6 +213,8 @@ struct ConnectionChecks {
         await model.undo()
         precondition(model.selected?.id == "f2" && model.selected?.name == "Before deleting")
         precondition(model.selected?.pageId == "design-page" && model.selected?.hidden == true && model.selected?.locked == true)
+        let restoreClaim = createBodies.last?["copiedFrom"] as? [String: String]
+        precondition(restoreClaim?["frameId"] == original.id && restoreClaim?["reason"] == "restore")
         await model.undo()
         precondition(model.selected?.name == original.name)
         await model.undo()
@@ -221,6 +233,8 @@ struct ConnectionChecks {
         precondition(model.selected?.html == original.html && model.selected?.width == original.width)
         precondition(model.selected?.name == original.name + " copy")
         precondition(model.selected?.hidden != true && model.selected?.locked != true)
+        let copyClaim = createBodies.last?["copiedFrom"] as? [String: String]
+        precondition(copyClaim?["frameId"] == copiedSource.id && copyClaim?["reason"] == "frame")
         await model.undo()
         precondition(!model.canUndo && model.canvas?.frames.isEmpty == true)
         failNext = true
@@ -304,6 +318,8 @@ struct ConnectionChecks {
                 precondition(createBodies.count == beforeCreates + 2)
                 precondition(createBodies.last?["pageId"] == nil, "Let the server choose an existing page after a stale-page rejection")
             }
+            let retryRestoreClaim = createBodies.last?["copiedFrom"] as? [String: String]
+            precondition(retryRestoreClaim?["frameId"] == deletedID && retryRestoreClaim?["reason"] == "restore")
             await model.undo()
             precondition(model.selected?.name == "Untitled frame", "Older edits must follow the restored frame on its new page")
             await model.undo()
@@ -317,6 +333,24 @@ struct ConnectionChecks {
         precondition(model.canUndo && frames.isEmpty)
         await model.undo()
         precondition(model.canvas?.frames.count == 1)
+        await model.undo()
+        precondition(!model.canUndo && frames.isEmpty)
+
+        // copiedElements metadata must not leak into undo inverse PATCHes, and
+        // fetchFrameSource returns uncomposed HTML or nil on 404.
+        await model.addFrame()
+        let srcFrame = model.selected!
+        try await model.patchFrame(srcFrame.id, patch: [
+            "html": "<p data-doop-id=\"abc123\">Original</p><p data-doop-id=\"def456\">Copy</p>",
+            "copiedElements": ["reason": "duplicate", "elements": [["fromFrameId": srcFrame.id, "fromElementId": "abc123", "toElementId": "def456"]]]
+        ])
+        await model.undo()
+        precondition(patchBodies.last?["copiedElements"] == nil, "Undo inverse must not resend copiedElements")
+        frames[srcFrame.id]!["sourceHtml"] = "<p>Source HTML</p>"
+        let loadedSource = await model.fetchFrameSource(srcFrame.id)
+        precondition(loadedSource?.html == "<p>Source HTML</p>" && loadedSource?.composed == true)
+        let missingSource = await model.fetchFrameSource("does-not-exist")
+        precondition(missingSource == nil)
         await model.undo()
         precondition(!model.canUndo && frames.isEmpty)
         print("Canvas edit checks passed (undo create/edit/move/delete, ID remapping, failed saves, retry, collaborator fields, comment post/echo).")

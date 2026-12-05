@@ -1,5 +1,6 @@
-import { clientIntegrations } from '@/integrations'
+import { clientIntegrations, integrationName, integrationText } from '@/integrations'
 import { AppIcon } from './ui/brand-mark'
+import { IntegrationIcon } from './IntegrationSlots'
 import type { ImportSource } from './ImportSources'
 import { t as translate, type Translate } from '@/lib/i18n'
 
@@ -13,9 +14,19 @@ export function importSources(t: Translate = translate): ImportSource[] {
       blurb: t('panels.importWebsiteBlurb'),
       icon: <AppIcon brand="website" />,
     },
-    ...clientIntegrations
-      .filter((i) => i.ImportSection && i.importSource)
-      .map((i) => ({ id: i.id, ...i.importSource! })),
+    ...clientIntegrations().flatMap((integration) => {
+      const { id, ImportSection, importSource } = integration
+      if (!ImportSection || !importSource) return []
+      const name = integrationName(integration, t)
+      return [
+        {
+          id,
+          title: integrationText(id, 'importSource.title', importSource.title, t, name),
+          blurb: integrationText(id, 'importSource.blurb', importSource.blurb, t, ''),
+          icon: <IntegrationIcon icon={importSource.icon} />,
+        },
+      ]
+    }),
     {
       id: 'liveapp',
       title: t('panels.importLiveApp'),

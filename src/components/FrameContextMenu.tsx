@@ -19,6 +19,7 @@ import { FrameExportModal } from './FrameExportModal'
 import { FrameHistoryModal } from './FrameHistoryModal'
 import { trackPngCopy } from '../lib/exportEvents'
 import { copyElementLink, type LinkTarget } from '../lib/elementLink'
+import { IntegrationMenuItems } from './IntegrationSlots'
 
 async function copyImageUrl(frame: Frame) {
   const notify = useStore.getState().pushNotice
@@ -181,6 +182,11 @@ export function FrameContextMenu({
                 : t(allLocked ? 'stage.unlock' : 'stage.lock')}
               <MenuHint>{MOD_KEY}⇧L</MenuHint>
             </ContextMenuItem>
+          </>
+        )}
+        <IntegrationMenuItems slot="frameMenu" props={{ frames: groupFrames() }} />
+        {!readOnly && (
+          <>
             <ContextMenuSeparator />
             <ContextMenuItem tone="danger" disabled={allLocked} onSelect={deleteSelection}>
               {groupSize > 1 ? t('stage.deleteFrames', { count: groupSize }) : t('stage.deleteFrame')}

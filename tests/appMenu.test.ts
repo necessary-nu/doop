@@ -3,11 +3,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 vi.mock('../src/lib/posthog', () => ({ posthog: { capture: vi.fn() } }))
 
-const { ACTIONS, MENUS, setActionHost } = await import('../src/lib/actions/registry')
+const { canvasActions, MENUS, setActionHost } = await import('../src/lib/actions/registry')
 const { firstChord } = await import('../src/lib/actions/chords')
 const { hasAppMenu, initAppMenu, nativeAccelerator, nativeMenus, nativeStates, runNativeItem, syncAppMenu } =
   await import('../src/lib/appMenu')
 const { useStore } = await import('../src/lib/store')
+const { registerIntegration, unregisterIntegrations } = await import('../src/integrations')
 type ActionHost = import('../src/lib/actions/registry').ActionHost
 type NativeMenuItem = import('../src/lib/appMenu').NativeMenuItem
 
@@ -43,6 +44,7 @@ function stubHost(overrides: Partial<ActionHost> = {}): ActionHost {
 const items = (menu: { items: (NativeMenuItem | null)[] }) => menu.items.filter((i) => i !== null)
 
 afterEach(() => {
+  unregisterIntegrations()
   setActionHost(null)
   vi.unstubAllGlobals()
   document.body.innerHTML = ''
@@ -61,19 +63,23 @@ describe('nativeAccelerator', () => {
     expect(nativeAccelerator({ key: ']' })).toBe('BracketRight')
     expect(nativeAccelerator({ key: '=', mod: true })).toBe('Cmd+Equal')
     expect(nativeAccelerator({ key: '.', mod: true })).toBe('Cmd+Period')
+    expect(nativeAccelerator({ key: '?', shift: true })).toBe('Shift+Slash')
     expect(nativeAccelerator({ key: 'PageUp' })).toBe('PageUp')
+    expect(nativeAccelerator({ key: 'backspace' })).toBe('Backspace')
     expect(nativeAccelerator({ key: 'Enter', mod: true, alt: true })).toBe('Alt+Cmd+Enter')
   })
 
   it('gives up on a key it has no name for', () => {
-    expect(nativeAccelerator({ key: '?', shift: true })).toBeNull()
+    expect(nativeAccelerator({ key: '§', shift: true })).toBeNull()
   })
 
   it('names every chord a menu row shows on a Mac', () => {
-    const unnamed = ACTIONS.filter((a) => {
-      const chord = firstChord(a.keys, true)
-      return chord && !nativeAccelerator(chord)
-    }).map((a) => a.id)
+    const unnamed = canvasActions()
+      .filter((a) => {
+        const chord = firstChord(a.keys, true)
+        return chord && !nativeAccelerator(chord)
+      })
+      .map((a) => a.id)
     expect(unnamed).toEqual([])
   })
 })
@@ -83,7 +89,11 @@ describe('nativeMenus', () => {
     const menus = nativeMenus()
     expect(menus.map((m) => m.id)).toEqual(MENUS.map((m) => m.id))
     const object = menus.find((m) => m.id === 'object')!
-    const sections = new Set(ACTIONS.filter((a) => a.menu === 'object').map((a) => a.section))
+    const sections = new Set(
+      canvasActions()
+        .filter((a) => a.menu === 'object')
+        .map((a) => a.section),
+    )
     expect(object.items.filter((i) => i === null)).toHaveLength(sections.size - 1)
     expect(object.items[0]).toEqual({
       id: 'frame-selection',
@@ -130,6 +140,37 @@ describe('nativeStates', () => {
     expect(state.get('rulers')).toEqual([true, true])
     expect(state.has('undo')).toBe(false)
   })
+
+  it('coerces non-boolean enabled and checked results to booleans', () => {
+    setActionHost(stubHost())
+    registerIntegration({
+      id: 'truthy',
+      name: () => 'Truthy',
+      actions: [
+        {
+          id: 'odd',
+          label: () => 'Odd',
+          menu: 'view',
+          section: 90,
+          enabled: (() => 'yes') as unknown as () => boolean,
+          checked: (() => 1) as unknown as () => boolean,
+          run: vi.fn(),
+        },
+        {
+          id: 'falsy',
+          label: () => 'Falsy',
+          menu: 'view',
+          section: 90,
+          enabled: (() => 0) as unknown as () => boolean,
+          checked: (() => '') as unknown as () => boolean,
+          run: vi.fn(),
+        },
+      ],
+    })
+    const state = new Map(nativeStates().map(([id, ...rest]) => [id, rest]))
+    expect(state.get('truthy:odd')).toEqual([true, true])
+    expect(state.get('truthy:falsy')).toEqual([false, false])
+  })
 })
 
 describe('runNativeItem', () => {
@@ -169,7 +210,7 @@ describe('runNativeItem', () => {
     runNativeItem('shortcuts', true)
     expect(presenting.openShortcuts).not.toHaveBeenCalled()
     /* ⌫ and Esc are the canvas page's own, with rules the registry does not know */
-    const selectNone = ACTIONS.find((a) => a.id === 'select-none')!
+    const selectNone = canvasActions().find((a) => a.id === 'select-none')!
     vi.spyOn(selectNone, 'enabled').mockReturnValue(true)
     const run = vi.spyOn(selectNone, 'run')
     setActionHost(stubHost())
@@ -210,6 +251,27 @@ describe('the shell bridge', () => {
     expect(sent[1].items.length).toBeLessThan(nativeStates().length)
   })
 
+  /* the shell starts before the packages' clients have loaded (src/main.tsx): the bar it was sent
+     then has none of their commands */
+  it('sends the menus again once a package registers, with its commands', async () => {
+    vi.stubGlobal('__DOOP_APP_MENU__', true)
+    initAppMenu()
+    const lastMenus = () => {
+      const sets = invoke.mock.calls.filter(([command]) => command === 'app_menu_set')
+      const [, { menus }] = sets[sets.length - 1] as [string, { menus: { items: ({ id: string } | null)[] }[] }]
+      return menus.flatMap((menu) => menu.items.flatMap((row) => (row ? [row.id] : [])))
+    }
+    expect(lastMenus()).not.toContain('later:go')
+    registerIntegration({
+      id: 'later',
+      name: () => 'Later',
+      actions: [{ id: 'go', label: () => 'Go later', menu: 'view', section: 90, run: vi.fn() }],
+    })
+    await vi.waitFor(() => expect(lastMenus()).toContain('later:go'))
+    unregisterIntegrations()
+    await vi.waitFor(() => expect(lastMenus()).not.toContain('later:go'))
+  })
+
   it('runs what the menu picks', () => {
     vi.stubGlobal('__DOOP_APP_MENU__', true)
     initAppMenu()
@@ -227,7 +289,7 @@ describe('the shell bridge', () => {
     initAppMenu()
     const [, handler] = listen.mock.calls[0] as [string, (e: { payload: unknown }) => void]
     setActionHost(stubHost())
-    const nextFrame = ACTIONS.find((a) => a.id === 'zoom-next-frame')!
+    const nextFrame = canvasActions().find((a) => a.id === 'zoom-next-frame')!
     const run = vi.spyOn(nextFrame, 'run').mockReturnValue(undefined)
     const comment = document.createElement('textarea')
     document.body.append(comment)

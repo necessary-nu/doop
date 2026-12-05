@@ -7,6 +7,7 @@ import android.os.PersistableBundle
 import android.webkit.*
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.*
+import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
 import java.io.ByteArrayInputStream
@@ -14,8 +15,18 @@ import java.io.File
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
+data class SelectionEditResult(val html:String,val copiedIds:List<Pair<String,String>>)
+
 object SelectionActions {
-    suspend fun edit(context:Context,frame:Frame,element:ElementSelection?,action:String,markup:String=""):String = withContext(Dispatchers.Main) {
+    fun copiedElementsPatch(reason:String,fromFrameId:String,copiedIds:List<Pair<String,String>>):JSONObject? {
+        if(fromFrameId.isEmpty() || copiedIds.isEmpty()) return null
+        val elements=JSONArray()
+        for((fromId,toId) in copiedIds) {
+            elements.put(obj("fromFrameId" to fromFrameId,"fromElementId" to fromId,"toElementId" to toId))
+        }
+        return obj("reason" to reason,"elements" to elements)
+    }
+    suspend fun editWithIds(context:Context,frame:Frame,element:ElementSelection?,action:String,markup:String=""):SelectionEditResult = withContext(Dispatchers.Main) {
         require(element==null || element.html==frame.html) { "This selection changed. Select it again." }
         withTimeout(10000) { suspendCancellableCoroutine { continuation ->
             val web=WebView(context)
@@ -26,11 +37,17 @@ object SelectionActions {
                 override fun onPageFinished(view:WebView,url:String) {
                     val script=context.assets.open("SelectionDOM.js").bufferedReader().use { it.readText() }
                     val args=listOf(frame.html,element?.selector ?: "",action,markup).joinToString(",") { JSONObject.quote(it) }
-                    view.evaluateJavascript("(function(){try{$script;return JSON.stringify({value:doopEditSelection($args)});}catch(e){return JSON.stringify({error:e.message});}})()") { result ->
+                    view.evaluateJavascript("(function(){try{$script;return JSON.stringify({value:doopEditSelectionWithIds($args)});}catch(e){return JSON.stringify({error:e.message});}})()") { result ->
                         try {
                             val response=JSONObject(JSONTokener(result).nextValue() as String)
                             response.string("error")?.let { error(it) }
-                            if(continuation.isActive) continuation.resume(response.getString("value"))
+                            val value=response.getJSONObject("value")
+                            val copied=value.optJSONArray("copiedIds")?.objects()?.mapNotNull { entry ->
+                                val from=entry.string("fromElementId") ?: return@mapNotNull null
+                                val to=entry.string("toElementId") ?: return@mapNotNull null
+                                from to to
+                            } ?: emptyList()
+                            if(continuation.isActive) continuation.resume(SelectionEditResult(value.getString("html"),copied))
                         } catch(e:Exception) { if(continuation.isActive) continuation.resumeWithException(e) }
                         finally { web.destroy() }
                     }
@@ -39,6 +56,8 @@ object SelectionActions {
             web.loadDataWithBaseURL("https://selection.invalid/","<meta http-equiv='Content-Security-Policy' content=\"default-src 'none'\"><body></body>","text/html","UTF-8",null)
         } }
     }
+    suspend fun edit(context:Context,frame:Frame,element:ElementSelection?,action:String,markup:String=""):String =
+        editWithIds(context,frame,element,action,markup).html
     suspend fun copy(context:Context,frame:Frame,element:ElementSelection?) {
         val markup=if(element==null) null else edit(context,frame,element,"copy")
         val payload=obj("frame" to frame.json(),"markup" to markup).toString()
@@ -55,8 +74,10 @@ object SelectionActions {
         val value=JSONObject(raw);val source=Frame.parse(value.getJSONObject("frame"));val markup=value.string("markup")
         if(markup==null) model.addFrame(source) else {
             val target=model.selected ?: error("Select a frame to paste this element into.")
-            val html=edit(context,target,model.element,"paste",markup)
-            model.patchFrame(target,obj("html" to html))
+            val edited=editWithIds(context,target,model.element,"paste",markup)
+            val patch=obj("html" to edited.html)
+            copiedElementsPatch("paste",source.id,edited.copiedIds)?.let { patch.put("copiedElements",it) }
+            model.patchFrame(target,patch)
         }
     }
     fun link(model:CanvasModel,frame:Frame?=model.selected,element:ElementSelection?=model.element):String = android.net.Uri.parse(model.client.server.origin+"/c/"+model.id).buildUpon().apply {

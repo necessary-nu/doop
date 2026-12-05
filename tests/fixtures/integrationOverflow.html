@@ -1,0 +1,29 @@
+<!doctype html>
+<html>
+  <body>
+    <script type="module">
+      import { measureOverflow } from '/src/integrationApi/index.ts'
+      import { FRAME_BOOTSTRAP } from '/src/lib/frameRuntime.ts'
+      import { registerFrameWindow, requestFrame } from '/src/lib/frameBridge.ts'
+
+      /* one frame's runtime, mounted the way FrameView mounts it and registered as frame `f` */
+      const iframe = document.createElement('iframe')
+      iframe.sandbox = 'allow-scripts'
+      iframe.style.cssText = 'display:block;border:0;width:400px;height:600px'
+      window.addEventListener('message', function onMessage(ev) {
+        if (ev.source !== iframe.contentWindow || ev.data?.type !== 'doop:frame-ready') return
+        window.removeEventListener('message', onMessage)
+        registerFrameWindow('f', iframe.contentWindow)
+        /* what an integration package's client gets: the client API's call, by frame id */
+        window.overflowHarness = {
+          show: async (html) => {
+            await requestFrame('f', 'doop:html', { html })
+          },
+          measure: (frameId, ids) => measureOverflow(frameId, ids),
+        }
+      })
+      iframe.srcdoc = FRAME_BOOTSTRAP
+      document.body.appendChild(iframe)
+    </script>
+  </body>
+</html>

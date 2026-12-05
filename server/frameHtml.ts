@@ -56,14 +56,30 @@ export function htmlLoaded(frame: Frame): boolean {
   return descriptor !== undefined && 'value' in descriptor
 }
 
-/** A standalone copy of a frame carrying `html`, for a render of one frame
- *  whose canvas is not loaded. Spreading the frame would read its html. */
-export function withHtml(frame: Frame, html: string): Frame {
+/** A frame's fields but `html`, never read. */
+function withoutHtml(frame: Frame): Frame {
   const copy = {} as Frame
   for (const [key, descriptor] of Object.entries(Object.getOwnPropertyDescriptors(frame))) {
     if (key !== 'html') Object.defineProperty(copy, key, descriptor)
   }
+  return copy
+}
+
+/** A standalone copy of a frame carrying `html`, for a render of one frame
+ *  whose canvas is not loaded. Spreading the frame would read its html. */
+export function withHtml(frame: Frame, html: string): Frame {
+  const copy = withoutHtml(frame)
   setHtml(copy, html)
+  return copy
+}
+
+/** A shallow copy of the frame as it is now, to be read later: the store's frame changes in place
+ *  as it is written again. Its html comes with it when loaded; when not, reading it throws as the
+ *  frame's would. */
+export function frameAsIs(frame: Frame): Frame {
+  if (htmlLoaded(frame)) return withHtml(frame, frame.html)
+  const copy = withoutHtml(frame)
+  unloadHtml(copy)
   return copy
 }
 

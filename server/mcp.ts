@@ -15,7 +15,7 @@ import type { Request, Response } from 'express'
 import { z } from 'zod'
 import { store } from './store.ts'
 import { composedHtml, stampRender } from './frameCompose.ts'
-import { TOOL_SHAPES, type SharedToolName } from './agentToolShapes.ts'
+import { RESIDENT_ONLY_TOOL_NAMES, TOOL_SHAPES, type SharedToolName } from './agentToolShapes.ts'
 import { sharedToolHandler } from './sharedToolHandlers.ts'
 import { isImportWriteFailure, runCanvasWrite } from './canvasWrites.ts'
 import { FIT_NEEDS_HTML, type FittedFrame, fitNotes, fitWrittenFrame, updateFrameMetaWithFit } from './frameFit.ts'
@@ -129,25 +129,13 @@ function extensionGuideLines(): string[] {
   return extensions.flatMap((extension) => extension.mcpGuideLines ?? [])
 }
 
-function text(data: unknown) {
-  return { content: [{ type: 'text' as const, text: typeof data === 'string' ? data : JSON.stringify(data, null, 2) }] }
-}
-
-/** Result payload plus a workflow nudge the agent reads at its decision point. */
-function textWithNudge(data: unknown, nudge: string) {
-  return {
-    content: [
-      { type: 'text' as const, text: JSON.stringify(data, null, 2) },
-      { type: 'text' as const, text: nudge },
-    ],
-  }
-}
-
 const REVIEW_NUDGE =
   'You have not seen this design yet. Call get_frame_screenshot on it now, judge it against the review checkpoints (fit, spacing, hierarchy, contrast, alignment, realism), and fix any issues before moving on.'
 
 import type { Actor, Frame } from '../shared/types.ts'
-import { loadToolTargets } from './toolLoads.ts'
+import { argsCanvases, loadToolTargets, registeredTools } from './toolLoads.ts'
+import { agentName, err, takeImportSlot, text, textWithNudge } from './toolHelpers.ts'
+import { callIntegrationTool, integrationTools, registerEachTool, type ToolCallExtra } from './integrationTools.ts'
 import { registerWebhookTools } from './mcpWebhooks.ts'
 import { rateLimiter } from './rateLimit.ts'
 import { DOOP_ATTR } from '../shared/doopAttrs.ts'
@@ -197,10 +185,6 @@ const MAX_MCP_PDF_BYTES = 15_000_000
 function croppedNote(frame: Frame, scale: number): string {
   const height = renderedHeight(frame, scale)
   return height < Math.round(frame.height) ? ` — cropped to the top ${height}px (pixel budget)` : ''
-}
-
-function err(message: string) {
-  return { content: [{ type: 'text' as const, text: `Error: ${message}` }], isError: true }
 }
 
 /** Reaches agents that start designing without having read the canvas's style guides. */
@@ -308,23 +292,12 @@ const searches = rateLimiter({ limit: env.MCP_SEARCHES_PER_MIN, windowMs: 60_000
    of retries from draining it */
 const generations = rateLimiter({ limit: env.MCP_GENERATIONS_PER_MIN, windowMs: 60_000 })
 
-/* importing writes a potentially large HTML frame, so keep it at the same
-   conservative per-user rate as the browser UI's import endpoint */
-const imports = rateLimiter({ limit: env.MCP_IMPORTS_PER_MIN, windowMs: 60_000 })
-
-const agentName = z
-  .string()
-  .describe(
-    'Your display name, shown live to everyone on the canvas (e.g. "Claude", "Codex"). Reuse the SAME name on every call so your work is attributed consistently.',
-  )
-
-/** owner is the connecting user's display name (for attribution); ownerId is
- *  their user id — canvases the agent creates or lists are scoped to it, the
- *  same isolation the web UI gets. clientName names the connecting client
- *  (handleMcpRequest builds one server per stateless request, so it is the
- *  name remembered from initialize, else the OAuth application's): feedback
- *  records it and agent presence reads its brand from it. */
-export function buildMcpServer(owner?: string, ownerId?: string, clientName?: string): McpServer {
+/** Doop's own tools on a new server, and the helpers they close over, which the integrations' tools are handed. */
+function doopServer(
+  owner?: string,
+  ownerId?: string,
+  clientName?: string,
+): { server: McpServer; helpers: McpToolHelpers } {
   const actorFrom = (agent_name?: string) => {
     const actor = actions.resolveActor({
       name: agent_name,
@@ -1339,7 +1312,7 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
           ...frameSummary(f, images),
           /* the full form is the document as rendered: the canvas's component stylesheets
              and token values composed in (server/frameCompose.ts) */
-          html: expand_components ? composedHtml(f.canvasId, f.html) : compactFrameHtml(f),
+          html: expand_components ? composedHtml(f, f.html) : compactFrameHtml(f),
           ...(instances.length ? { instances } : {}),
         }),
         f.canvasId,
@@ -1927,7 +1900,7 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
       } catch (e) {
         return err(e instanceof Error ? e.message : 'invalid webpage URL')
       }
-      if (!imports.take(ownerId ?? agent_name)) return err('webpage import rate limit — wait a minute')
+      if (!takeImportSlot(ownerId ?? agent_name)) return err('webpage import rate limit — wait a minute')
       try {
         const actor = actorFrom(agent_name)
         const { imported, frame } = await createImportedWebpageFrame({
@@ -1976,24 +1949,6 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
       }
     },
   )
-
-  /* extension tools get the same
-     per-session helpers the built-in tools close over */
-  const extensionHelpers: McpToolHelpers = {
-    ownerId,
-    agentName,
-    actorFrom,
-    canvasFor,
-    noCanvas,
-    err,
-    text,
-    textWithNudge,
-    withFeedback,
-    withStatusNudge,
-    frameSummary,
-    takeImportSlot: (key) => imports.take(key),
-  }
-  for (const extension of extensions) extension.registerMcpTools?.(server, extensionHelpers)
 
   for (const tool of COMPONENT_TOOLS) {
     server.registerTool(
@@ -2125,14 +2080,17 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
       const live = frameFor(frame_id, 'view')
       if (!live) return noFrame(frame_id)
       arrive(live.canvasId, agent_name)
-      /* a snapshot: an edit landing while Chromium renders must not stamp
-         this older image with its newer updatedAt, or the cache would serve
-         it as current for the next five minutes */
-      const f = { ...live }
-      const stamp = stampRender(renderStamp(f), f)
       try {
-        const png = await renderFrame(f, scale ?? 1)
-        /* the ChatGPT card loads this exact image next — serve it from cache */
+        /* render and stamp through withRenderSource so integration page data is loaded (or
+           marked incomplete when a package failed to load), held across the render, and
+           snapshotted so an edit landing while Chromium renders cannot stamp this older
+           image with its newer updatedAt */
+        const { f, png, stamp } = await store.withRenderSource(live, async (source) => {
+          const stamp = stampRender(renderStamp(source), source)
+          const png = await renderFrame(source, scale ?? 1)
+          return { f: source, png, stamp }
+        })
+        /* the ChatGPT card loads this exact image next — serve it from cache when complete */
         primeImage(f, scale ?? 1, png, stamp)
         return withPreview(
           withFeedbackNotice(
@@ -2396,7 +2354,59 @@ export function buildMcpServer(owner?: string, ownerId?: string, clientName?: st
     },
   )
 
+  /* the integrations' tools close over the helpers Doop's own tools use, for this request's account */
+  const helpers: McpToolHelpers = {
+    ownerId,
+    agentName,
+    actorFrom,
+    canvasFor,
+    frameFor,
+    noCanvas,
+    err,
+    text,
+    textWithNudge,
+    withFeedback,
+    withStatusNudge,
+    frameSummary,
+    takeImportSlot,
+  }
+  return { server, helpers }
+}
+
+/** owner is the connecting user's display name (for attribution); ownerId is
+ *  their user id — canvases the agent creates or lists are scoped to it, the
+ *  same isolation the web UI gets. clientName names the connecting client
+ *  (handleMcpRequest builds one server per stateless request, so it is the
+ *  name remembered from initialize, else the OAuth application's): feedback
+ *  records it and agent presence reads its brand from it. Doop's tools come
+ *  first, then each integration's, captured for this request
+ *  (server/integrationTools.ts). */
+export function buildMcpServer(owner?: string, ownerId?: string, clientName?: string): McpServer {
+  const { server, helpers } = doopServer(owner, ownerId, clientName)
+  registerEachTool(integrationTools(helpers, [...registeredTools(server), ...RESIDENT_ONLY_TOOL_NAMES]), (tool) => {
+    /* the SDK calls a tool with an input schema (args, extra), one without (extra) alone */
+    const call = (...params: unknown[]) => {
+      const [args, extra] =
+        tool.config.inputSchema === undefined
+          ? [undefined, params[0]]
+          : [params[0] as Record<string, unknown>, params[1]]
+      return callIntegrationTool(tool, args, extra as ToolCallExtra, {
+        canvasIds: argsCanvases(args),
+        canWrite: (canvasId, need) =>
+          helpers.canvasFor(canvasId, need) ? undefined : `no ${need} access to canvas ${canvasId}`,
+      })
+    }
+    server.registerTool(tool.name, tool.config as never, call as never)
+  })
   return server
+}
+
+let cachedDoopMcpToolNames: readonly string[] | undefined
+
+/** The names of the tools Doop itself offers over MCP, the integrations' left out: what no integration's tool may
+ *  be called (server/integrationLoader.ts). */
+export function doopMcpToolNames(): readonly string[] {
+  return (cachedDoopMcpToolNames ??= registeredTools(doopServer().server))
 }
 
 /** Stateless streamable-HTTP MCP endpoint. */

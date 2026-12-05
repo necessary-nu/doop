@@ -1,10 +1,13 @@
 import type { TextFormatCommand } from './richText'
 import type { Frame } from '../../shared/types'
+import type { ElementCopyClaim, ElementCopyEntry, ElementCopyReason } from '../../shared/frameCopy'
+import { isElementId, newElementId } from '../../shared/elementId'
 import type { ReorderMove } from './keys'
 import { restackMany, roomAt, stackOf, type StackWrite } from '../../shared/frameStack'
 import { canEditOpenCanvas, pickedSelectors, useStore } from './store'
 import { t } from './i18n'
 import { api, ApiError, errorMessage } from './api'
+import { frameSource, IntegrationStripError } from './frameCompose'
 import { formatElementText, inspectElement, nudgeElements, requestFrame } from './frameBridge'
 import { isCanvasElement } from './drawing'
 import { copyFrames, duplicateFrames } from './frameClipboard'
@@ -33,6 +36,7 @@ import {
   elementFate,
   elementHtml,
   elementIdAt,
+  elementIdsIn,
   elementName,
   elementPath,
   freshElementId,
@@ -50,6 +54,7 @@ import {
   reorderElements,
   shiftElement,
   uniqueIdsIn,
+  type CopiedElementId,
   type DropTarget,
   type FlowPlacement,
   type MovedElement,
@@ -135,11 +140,42 @@ export function renameLayer(frameId: string, selector: string, value: string) {
   })
 }
 
-export function saveFrameHtml(frame: Frame, html: string) {
+/** Build an `ElementCopyClaim` for a frame save, or undefined when no stamped elements moved/copied. */
+export function elementCopyClaimOf(
+  reason: ElementCopyReason,
+  entries: readonly ElementCopyEntry[],
+): ElementCopyClaim | undefined {
+  if (!entries.length) return undefined
+  return { reason, elements: [...entries] }
+}
+
+/** Restore linked package data onto `toFrameId` before rolling back a failed cross-frame move.
+ *  Sends a provenance-only `reason: 'move'` claim without overwriting `html`, so a concurrent
+ *  edit to the source stands and any moved links return before the destination copy is removed
+ *  or deleted. Best-effort: never blocks rollback if the source is gone or unreachable. */
+export async function restoreMovedElements(toFrameId: string, entries: readonly ElementCopyEntry[]): Promise<void> {
+  const copiedElements = elementCopyClaimOf('move', entries)
+  if (!copiedElements) return
+  await api.updateFrame(toFrameId, { copiedElements }).catch(() => undefined)
+}
+
+export function saveFrameHtml(frame: Frame, html: string, copiedElements?: ElementCopyClaim) {
+  let source: string
+  try {
+    source = frameSource(html, frame.id)
+  } catch (error) {
+    if (error instanceof IntegrationStripError) {
+      useStore.getState().pushNotice(error.message)
+      return
+    }
+    throw error
+  }
   // Layer commands each need their own undo step, even when invoked rapidly.
-  recordUpdate(frame.id, { html: frame.html }, { html }, true)
-  useStore.getState().patchFrameLocal(frame.id, { html })
-  trackSave(api.updateFrame(frame.id, { html }).catch(console.error))
+  recordUpdate(frame.id, { html: frame.html }, { html: source }, true)
+  useStore.getState().patchFrameLocal(frame.id, { html: source })
+  trackSave(
+    api.updateFrame(frame.id, { html: source, ...(copiedElements ? { copiedElements } : {}) }).catch(console.error),
+  )
 }
 
 /* ---- locks ---- */
@@ -318,7 +354,14 @@ export function duplicateLayers(frame: Frame, selectors: string[]) {
   }
   const duplicated = duplicateElements(frame.html, selectors)
   if (!duplicated) return
-  saveFrameHtml(frame, duplicated.html)
+  saveFrameHtml(
+    frame,
+    duplicated.html,
+    elementCopyClaimOf(
+      'duplicate',
+      duplicated.copiedIds.map((c) => ({ fromFrameId: frame.id, ...c })),
+    ),
+  )
   const store = useStore.getState()
   const picked = store.selectedElement?.frameId === frame.id ? pickedSelectors(store) : []
   if (!picked.some((selector) => selectors.includes(selector))) return
@@ -503,9 +546,9 @@ export function replaceLayerHtml(frame: Frame, selector: string, outerHtml: stri
 
 /* a moved element keeps the selection: its selector changes with its
    position, so the rail and the frame outline have to be pointed at the new one */
-function commitMove(frame: Frame, moved: MovedElement | null): boolean {
+function commitMove(frame: Frame, moved: MovedElement | null, copiedElements?: ElementCopyClaim): boolean {
   if (!moved) return false
-  saveFrameHtml(frame, moved.html)
+  saveFrameHtml(frame, moved.html, copiedElements)
   const store = useStore.getState()
   store.select(frame.id)
   store.setSelectedElement({ frameId: frame.id, selector: moved.selector })
@@ -569,7 +612,14 @@ export function dropLayerCopy(pressed: Frame, selector: string, target: DropTarg
   const moved =
     moveElement(duplicated.html, copy, target, flow) ??
     (inOwnSlot(duplicated.html, copy, target) ? { html: duplicated.html, selector: copy } : null)
-  return commitMove(frame, moved)
+  return commitMove(
+    frame,
+    moved,
+    elementCopyClaimOf(
+      'duplicate',
+      duplicated.copiedIds.map((c) => ({ fromFrameId: frame.id, ...c })),
+    ),
+  )
 }
 
 /** The frame's HTML with a copy of the element right after it, and the
@@ -577,10 +627,13 @@ export function dropLayerCopy(pressed: Frame, selector: string, target: DropTarg
  *  original by its ids would miss it: when any id was renamed, the rules
  *  the original relies on come along, scoped to the copy and renamed with
  *  it, as they would for a copy into another frame. */
-export function styledCopy(html: string, selector: string): { html: string; selector: string } | null {
+export function styledCopy(
+  html: string,
+  selector: string,
+): { html: string; selector: string; copiedIds: CopiedElementId[] } | null {
   const duplicated = styledCopies(html, [selector])
   const copy = duplicated?.selectors[0]
-  return duplicated && copy ? { html: duplicated.html, selector: copy } : null
+  return duplicated && copy ? { html: duplicated.html, selector: copy, copiedIds: duplicated.copiedIds } : null
 }
 
 /** styledCopy for several elements at once, each copy right after its
@@ -589,7 +642,10 @@ export function styledCopy(html: string, selector: string): { html: string; sele
  *  paths come back in the same order. Each copy wears a scope of its own,
  *  so the rules carried for one never reach another (a copy taken from a
  *  dark section keeps its colours to itself), as a paste of several does. */
-export function styledCopies(html: string, selectors: string[]): { html: string; selectors: string[] } | null {
+export function styledCopies(
+  html: string,
+  selectors: string[],
+): { html: string; selectors: string[]; copiedIds: CopiedElementId[] } | null {
   const scopes = selectors.map(() => newScope())
   const duplicated = duplicateElements(html, selectors, { name: DOOP_ATTR.carriedScope, value: scopes })
   if (!duplicated || duplicated.selectors.length !== selectors.length) return null
@@ -599,10 +655,17 @@ export function styledCopies(html: string, selectors: string[]): { html: string;
         duplicated.renamed,
       )
     : ''
-  if (css.trim()) return { html: withCarriedCss(duplicated.html, css, scopes), selectors: duplicated.selectors }
+  if (css.trim())
+    return {
+      html: withCarriedCss(duplicated.html, css, scopes),
+      selectors: duplicated.selectors,
+      copiedIds: duplicated.copiedIds,
+    }
   /* nothing to carry: the copies need no scope mark either */
   const plain = duplicateElements(html, selectors)
-  return plain && plain.selectors.length === selectors.length ? { html: plain.html, selectors: plain.selectors } : null
+  return plain && plain.selectors.length === selectors.length
+    ? { html: plain.html, selectors: plain.selectors, copiedIds: plain.copiedIds }
+    : null
 }
 
 /* a drop that would put the element where it already is */
@@ -630,15 +693,24 @@ export interface WorldRect {
   height: number
 }
 
+function layerCopyDocumentWithIds(
+  html: string,
+  selector: string,
+): { html: string; copiedIds: CopiedElementId[] } | null {
+  const markup = elementHtml(html, selector)
+  if (!markup) return null
+  const scope = newScope()
+  const remapped = remapElementIds(markup)
+  const doc = standaloneDocument(scopeMarkup(remapped.html, scope))
+  const carried = doc ? withCarriedCss(doc, carriedCss(html, selector, scope), scope) : null
+  return carried ? { html: carried, copiedIds: remapped.copiedIds } : null
+}
+
 /** The page a copy of the layer shows on by itself: a standalone element's
  *  document, the layer filling it with the CSS it relies on in its frame.
  *  Null when the selector no longer resolves. */
 export function layerCopyDocument(html: string, selector: string): string | null {
-  const markup = elementHtml(html, selector)
-  if (!markup) return null
-  const scope = newScope()
-  const doc = standaloneDocument(scopeMarkup(withoutElementIds(markup), scope))
-  return doc ? withCarriedCss(doc, carriedCss(html, selector, scope), scope) : null
+  return layerCopyDocumentWithIds(html, selector)?.html ?? null
 }
 
 /** Finish an ⌥ drag let go off its frame: a copy of the layer lands at
@@ -661,14 +733,25 @@ export function copyLayerOut(pressed: Frame, selector: string, rect: WorldRect, 
     if (!dest || dest.html !== into.html || dest.locked) return Promise.resolve(false)
     const placed = placedCopy(source.html, selector, dest, box)
     if (!placed) return Promise.resolve(false)
-    saveFrameHtml(dest, placed.html)
+    saveFrameHtml(
+      dest,
+      placed.html,
+      elementCopyClaimOf(
+        'duplicate',
+        placed.copiedIds.map((c) => ({ fromFrameId: source.id, ...c })),
+      ),
+    )
     const store = useStore.getState()
     store.select(dest.id)
     store.setSelectedElement({ frameId: dest.id, selector: placed.selector })
     return Promise.resolve(true)
   }
-  const html = layerCopyDocument(source.html, selector)
-  if (!html) return Promise.resolve(false)
+  const built = layerCopyDocumentWithIds(source.html, selector)
+  if (!built) return Promise.resolve(false)
+  const copiedElements = elementCopyClaimOf(
+    'duplicate',
+    built.copiedIds.map((c) => ({ fromFrameId: source.id, ...c })),
+  )
   const [node] = buildLayerTree(`<body>${elementHtml(source.html, selector) ?? ''}</body>`)
   /* an undo pressed while the copy is on its way waits for it, so it takes
      the copy back rather than the edit before it */
@@ -679,7 +762,8 @@ export function copyLayerOut(pressed: Frame, selector: string, rect: WorldRect, 
         name: node?.label ?? 'Layer',
         pageId: source.pageId,
         ...box,
-        html,
+        html: built.html,
+        ...(copiedElements ? { copiedElements } : {}),
       })
     } catch (err) {
       useStore.getState().pushNotice(errorMessage(err, 'Couldn’t copy the layer onto the canvas'))
@@ -708,13 +792,19 @@ function placedCopy(
   selector: string,
   dest: Frame,
   box: WorldRect,
-): { html: string; selector: string } | null {
+): { html: string; selector: string; copiedIds: CopiedElementId[] } | null {
   const markup = elementHtml(sourceHtml, selector)
   if (!markup) return null
   const scope = newScope()
   const doc = new DOMParser().parseFromString(dest.html, 'text/html')
+  const avoid = new Set<string>()
+  for (const node of doc.querySelectorAll(`[${DOOP_ATTR.id}]`)) {
+    const id = node.getAttribute(DOOP_ATTR.id)
+    if (id) avoid.add(id)
+  }
+  const remapped = remapElementIds(markup, avoid)
   const tpl = doc.createElement('template')
-  tpl.innerHTML = scopeMarkup(withoutElementIds(markup), scope)
+  tpl.innerHTML = scopeMarkup(remapped.html, scope)
   const el = tpl.content.firstElementChild as HTMLElement | SVGElement | null
   if (!el) return null
   for (const name of ['transform', 'translate', 'scale', 'rotate']) el.style.setProperty(name, 'none', 'important')
@@ -732,15 +822,39 @@ function placedCopy(
   const css = renameInCss(carriedCss(sourceHtml, selector, scope), uniqueIdsIn(doc, el))
   doc.body.append(el)
   const html = withCarriedCss('<!doctype html>\n' + doc.documentElement.outerHTML, css, scope)
-  return html ? { html, selector: elementPath(el) } : null
+  return html ? { html, selector: elementPath(el), copiedIds: remapped.copiedIds } : null
 }
 
-/* a copy is a new element: comments and links stay on the original */
-function withoutElementIds(markup: string): string {
+/** Replace every valid `data-doop-id` in `markup` with a fresh id unique
+ *  against `avoid` (and within `markup`), stripping invalid ones. A copy is a
+ *  new element, so comments and links stay on the original while integrations
+ *  can follow copied elements through the returned pairs. */
+export function remapElementIds(
+  markup: string,
+  avoid?: ReadonlySet<string>,
+): { html: string; copiedIds: CopiedElementId[] } {
   const tpl = document.createElement('template')
   tpl.innerHTML = markup
-  for (const el of tpl.content.querySelectorAll(`[${DOOP_ATTR.id}]`)) el.removeAttribute(DOOP_ATTR.id)
-  return tpl.innerHTML
+  const nodes = [...tpl.content.querySelectorAll(`[${DOOP_ATTR.id}]`)]
+  const used = new Set(avoid)
+  for (const el of nodes) {
+    const id = el.getAttribute(DOOP_ATTR.id)
+    if (id) used.add(id)
+  }
+  const copiedIds: CopiedElementId[] = []
+  for (const el of nodes) {
+    const oldId = el.getAttribute(DOOP_ATTR.id)
+    if (!oldId || !isElementId(oldId)) {
+      el.removeAttribute(DOOP_ATTR.id)
+      continue
+    }
+    let nextId = newElementId()
+    while (nextId === oldId || used.has(nextId)) nextId = newElementId()
+    el.setAttribute(DOOP_ATTR.id, nextId)
+    used.add(nextId)
+    copiedIds.push({ fromElementId: oldId, toElementId: nextId })
+  }
+  return { html: tpl.innerHTML, copiedIds }
 }
 
 /** Whether a layer from another frame may be dropped into `frame`: not a
@@ -802,14 +916,21 @@ export function transferLayer(pressed: Frame, selector: string, over: Frame, tar
   store.setSelectedElement({ frameId: dest.id, selector: placed.selector })
   /* the entry goes in now, in its place among the edits around it; a move
      that is rolled back takes it out again, so there is nothing to undo */
-  const entry = recordDrawingTransfer({ before: dest, after: destAfter }, { before: source, after: sourceAfter })
+  const moveEntries = (moved.copiedIds ?? []).map((c) => ({ fromFrameId: source.id, ...c }))
+  const copiedElements = elementCopyClaimOf('move', moveEntries)
+  const entry = recordDrawingTransfer(
+    { before: dest, after: destAfter },
+    { before: source, after: sourceAfter },
+    undefined,
+    moveEntries.map((m) => ({ ...m, toFrameId: dest.id })),
+  )
   /* the destination is saved first; every write is conditional on the
      version this move started from, so a collaborator's edit in the
      meantime wins and the screen shows it */
   let saved: Frame | null = null
   trackSave(
     api
-      .updateFrame(dest.id, { html: placed.html }, dest.updatedAt)
+      .updateFrame(dest.id, { html: placed.html, ...(copiedElements ? { copiedElements } : {}) }, dest.updatedAt)
       .then((frame) => {
         saved = frame
         return shell
@@ -841,6 +962,15 @@ export function transferLayer(pressed: Frame, selector: string, over: Frame, tar
         if (remote) s.upsertFrame(remote)
         s.pushNotice(errorMessage(err, `Couldn’t move the layer to “${dest.name}”`))
         if (!saved) return
+        /* return any moved package links to the source while the destination still holds the copy */
+        await restoreMovedElements(
+          source.id,
+          moveEntries.map((m) => ({
+            fromFrameId: dest.id,
+            fromElementId: m.toElementId,
+            toElementId: m.fromElementId,
+          })),
+        )
         /* the restore is conditional on the version this move wrote: a
            collaborator's newer save stays, and the screen shows the
            duplicate the server holds rather than hiding it */
@@ -894,6 +1024,7 @@ export function transferLayers(
      target, each next right after the last, carrying the CSS it relies on */
   let html = dest.html
   const placedSelectors: string[] = []
+  const movedEntries: ElementCopyEntry[] = []
   for (const src of srcs) {
     for (const sel of src.members) {
       const scope = newScope()
@@ -906,10 +1037,12 @@ export function transferLayers(
         : target
       const placed = markup === null ? null : placeElement(html, at, markup)
       if (!placed) return false
+      for (const c of placed.copiedIds ?? []) movedEntries.push({ fromFrameId: src.before.id, ...c })
       html = withCarriedCss(placed.html, renameInCss(carriedCss(src.before.html, sel, scope), placed.renamed), scope)
       placedSelectors.push(placed.selector)
     }
   }
+  const copiedElements = elementCopyClaimOf('move', movedEntries)
   const destAfter = { ...dest, html }
   const store = useStore.getState()
   store.patchFrameLocal(dest.id, { html })
@@ -924,12 +1057,13 @@ export function transferLayers(
   const entry = recordLayersTransfer(
     { before: dest, after: destAfter },
     srcs.map((src) => ({ before: src.before, after: src.shell ? null : { ...src.before, html: src.emptied! } })),
+    movedEntries.map((m) => ({ ...m, toFrameId: dest.id })),
   )
   /* the destination is saved first; every write is conditional on the
      version this move started from, so a collaborator's edit in the
      meantime wins and the screen shows it */
   trackSave(
-    api.updateFrame(dest.id, { html }, dest.updatedAt).then(
+    api.updateFrame(dest.id, { html, ...(copiedElements ? { copiedElements } : {}) }, dest.updatedAt).then(
       () =>
         Promise.allSettled(
           srcs.map(async (src) => {
@@ -1026,6 +1160,11 @@ async function lift(pressed: Frame, selector: string, room?: StackRoom): Promise
   if (!html) return false
   const unchanged = () => useStore.getState().canvas?.frames.find((f) => f.id === source.id)?.html === source.html
   if (!unchanged()) return false
+  const movedIds = elementIdsIn(html)
+  const copiedElements = elementCopyClaimOf(
+    'move',
+    movedIds.map((id) => ({ fromFrameId: source.id, fromElementId: id, toElementId: id })),
+  )
   let created: Frame
   try {
     created = await api.createFrame(source.canvasId, {
@@ -1038,6 +1177,7 @@ async function lift(pressed: Frame, selector: string, room?: StackRoom): Promise
       height: Math.max(1, Math.round(rect.height)),
       html,
       z: room?.z,
+      ...(copiedElements ? { copiedElements } : {}),
     })
   } catch (err) {
     useStore.getState().pushNotice(errorMessage(err, 'Couldn’t move the layer onto the canvas'))
@@ -1047,9 +1187,10 @@ async function lift(pressed: Frame, selector: string, room?: StackRoom): Promise
   if (store.canvas?.id !== source.canvasId) return true
   /* the source may have been edited while the frame was created: that
      edit wins, and the copy just made goes away again */
+  const reverseMoved = movedIds.map((id) => ({ fromFrameId: created.id, fromElementId: id, toElementId: id }))
   if (!unchanged()) {
     store.pushNotice(`“${source.name}” changed during the move; the layer stayed where it was`)
-    trackSave(dropCreated(created))
+    trackSave(restoreMovedElements(source.id, reverseMoved).then(() => dropCreated(created)))
     return false
   }
   store.upsertFrame(created)
@@ -1067,6 +1208,7 @@ async function lift(pressed: Frame, selector: string, room?: StackRoom): Promise
     { before: null, after: created },
     { before: source, after: { ...source, html: emptied } },
     room?.stack ?? undefined,
+    movedIds.map((id) => ({ fromFrameId: source.id, toFrameId: created.id, fromElementId: id, toElementId: id })),
   )
   trackSave(
     api.updateFrame(source.id, { html: emptied }, source.updatedAt).catch(async (err: unknown) => {
@@ -1086,6 +1228,7 @@ async function lift(pressed: Frame, selector: string, room?: StackRoom): Promise
       if (remote?.id === source.id) s.upsertFrame(remote)
       s.pushNotice(errorMessage(err, `Couldn’t take the layer out of “${source.name}”`))
       s.removeFrame(created.id)
+      await restoreMovedElements(source.id, reverseMoved)
       await dropCreated(created)
     }),
   )

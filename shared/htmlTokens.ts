@@ -154,6 +154,91 @@ export function* htmlTokens(html: string): Generator<HtmlToken> {
   }
 }
 
+/* what the parser puts in the head when it meets them before the body has begun */
+const HEAD_CONTENT = new Set([
+  'base',
+  'basefont',
+  'bgsound',
+  'link',
+  'meta',
+  'noframes',
+  'noscript',
+  'script',
+  'style',
+  'template',
+  'title',
+])
+
+/* text the parser keeps in the head: the tokenizer's whitespace, written out or as a character
+   reference (`&#32;`, `&#x9;`, `&Tab;`, `&NewLine;`), which it decodes before it decides */
+const BLANK =
+  /^(?:[\t\n\f\r ]|&#0*(?:9|10|12|13|32)(?![0-9]);?|&#[xX]0*(?:9|[aAcCdD]|20)(?![0-9a-fA-F]);?|&(?:Tab|NewLine);)*$/
+
+/* HTML void elements: they carry no end tag, so `<br>` and `<br/>` have the same signature */
+const VOID_ELEMENTS = new Set([
+  'area',
+  'base',
+  'br',
+  'col',
+  'embed',
+  'hr',
+  'img',
+  'input',
+  'link',
+  'meta',
+  'param',
+  'source',
+  'track',
+  'wbr',
+])
+
+/**
+ * The element structure of a document's body, in document order, one string (start tags by name
+ * and non-void end tags as `/name`): two documents answer the same exactly when neither has an
+ * element of its body added, removed, reordered or reparented, whatever their text, attributes
+ * and head. The body begins at its `<body>` tag, or where the parser would begin it in a document
+ * that has none (a fragment): at the first start tag that is not head content (with `<template>`
+ * nesting kept in the head), or the first text that is not whitespace (character references
+ * decoded). A stretch the tokenizer has not finished (a stream cut mid-tag) is not counted.
+ */
+export function bodyElements(html: string): string {
+  const names: string[] = []
+  let inBody = false
+  /* a `<template>` in the head holds any markup: none of it begins the body */
+  let headTemplates = 0
+  for (const token of htmlTokens(html)) {
+    if (token.kind === 'text') {
+      if (!inBody && !headTemplates && !token.raw && !BLANK.test(html.slice(token.start, token.end))) inBody = true
+      continue
+    }
+    if (token.kind !== 'tag') continue
+    const { name, closing } = token
+    if (!inBody && headTemplates) {
+      if (name === 'template') headTemplates += closing ? -1 : 1
+      continue
+    }
+    if (name === 'html' || name === 'head' || name === 'body') {
+      if (name === 'body' && !closing) inBody = true
+      continue
+    }
+    if (!inBody) {
+      if (closing) continue
+      if (name === 'template') {
+        headTemplates++
+        continue
+      }
+      if (HEAD_CONTENT.has(name)) continue
+      inBody = true
+    }
+    if (closing) {
+      if (!VOID_ELEMENTS.has(name)) names.push(`/${name}`)
+    } else {
+      names.push(name)
+    }
+  }
+  return names.join(' ')
+}
+
 /**
  * The stretches of `html` in which no tag can start: every comment and doctype, and every
  * raw-text element whole, from its start tag to the end of its end tag. One still open at the

@@ -52,6 +52,26 @@ enum SelectionError: LocalizedError {
 @MainActor
 final class SelectionDOM {
     static func apply(_ action: String, to selection: CanvasSelection, markup: String = "") async throws -> String {
+        let result = try await run("globalThis.doopEditSelection(html, selector, action, markup)", action: action, on: selection, markup: markup)
+        guard let html = result as? String else { throw SelectionError.message("Couldn’t edit this selection.") }
+        return html
+    }
+
+    static func edit(_ action: String, on selection: CanvasSelection, markup: String = "") async throws -> (html: String, copiedIds: [[String: String]]) {
+        let result = try await run("globalThis.doopEditSelectionWithIds(html, selector, action, markup)", action: action, on: selection, markup: markup)
+        guard let payload = result as? [String: Any], let html = payload["html"] as? String else {
+            throw SelectionError.message("Couldn’t edit this selection.")
+        }
+        let rawCopied = payload["copiedIds"] as? [[String: Any]] ?? []
+        let copiedIds: [[String: String]] = rawCopied.compactMap { entry in
+            guard let fromId = entry["fromElementId"] as? String,
+                  let toId = entry["toElementId"] as? String else { return nil }
+            return ["fromElementId": fromId, "toElementId": toId]
+        }
+        return (html, copiedIds)
+    }
+
+    private static func run(_ expression: String, action: String, on selection: CanvasSelection, markup: String) async throws -> Any? {
         guard let source = Bundle.main.url(forResource: "SelectionDOM", withExtension: "js") else {
             throw SelectionError.message("The selection editor is unavailable.")
         }
@@ -64,10 +84,9 @@ final class SelectionDOM {
             encodedContentRuleList: #"[{"trigger":{"url-filter":".*"},"action":{"type":"block"}}]"#)
         if let rules { configuration.userContentController.add(rules) }
         let web = WKWebView(frame: .zero, configuration: configuration)
-        let result: Any?
         do {
-            result = try await web.callAsyncJavaScript(
-                script + "\nreturn globalThis.doopEditSelection(html, selector, action, markup);",
+            return try await web.callAsyncJavaScript(
+                script + "\nreturn \(expression);",
                 arguments: ["html": selection.frame.html, "selector": selection.element?.selector ?? "", "action": action, "markup": markup],
                 in: nil, contentWorld: .defaultClient)
         } catch {
@@ -76,8 +95,6 @@ final class SelectionDOM {
             }
             throw error
         }
-        guard let html = result as? String else { throw SelectionError.message("Couldn’t edit this selection.") }
-        return html
     }
 }
 
@@ -222,7 +239,7 @@ extension CanvasModel {
     }
 
     func duplicateSelection(_ selection: CanvasSelection) async throws {
-        if selection.element != nil { try await editSelection(selection, action: "duplicate") }
+        if selection.element != nil { try await editSelection(selection, action: "duplicate", fromFrameID: selection.frame.id) }
         else {
             try validateSelection(selection, editing: true)
             try await pasteFrame(selection.frame)
@@ -241,7 +258,7 @@ extension CanvasModel {
         let clipboard = try CanvasClipboard.read()
         if let markup = clipboard.markup {
             guard let selection else { throw SelectionError.message("Select a frame to paste this element into.") }
-            try await editSelection(selection, action: "paste", markup: markup)
+            try await editSelection(selection, action: "paste", markup: markup, fromFrameID: clipboard.frame.id)
         } else { try await pasteFrame(clipboard.frame) }
     }
 
@@ -254,13 +271,23 @@ extension CanvasModel {
         if editing && current.locked == true { throw SelectionError.message("Unlock this frame before editing it.") }
     }
 
-    private func editSelection(_ selection: CanvasSelection, action: String, markup: String = "") async throws {
+    private func editSelection(_ selection: CanvasSelection, action: String, markup: String = "", fromFrameID: String? = nil) async throws {
         guard canEdit else { throw editRefusal }
         try validateSelection(selection, editing: true)
-        let html = try await SelectionDOM.apply(action, to: selection, markup: markup)
+        let result = try await SelectionDOM.edit(action, on: selection, markup: markup)
         // Parsing yields to the run loop. Never overwrite a collaborator's newer HTML.
         try validateSelection(selection, editing: true)
-        try await patchFrame(selection.frame.id, patch: ["html": html])
+        var patch: [String: Any] = ["html": result.html]
+        if (action == "duplicate" || action == "paste"), let sourceFrameID = fromFrameID, !result.copiedIds.isEmpty {
+            let elements: [[String: String]] = result.copiedIds.compactMap { pair in
+                guard let fromId = pair["fromElementId"], let toId = pair["toElementId"] else { return nil }
+                return ["fromFrameId": sourceFrameID, "fromElementId": fromId, "toElementId": toId]
+            }
+            if !elements.isEmpty {
+                patch["copiedElements"] = ["reason": action, "elements": elements]
+            }
+        }
+        try await patchFrame(selection.frame.id, patch: patch)
     }
 
 }

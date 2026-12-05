@@ -5,6 +5,7 @@
  * these calls instead of holding an iframe ref of its own.
  */
 import type { DropTarget, FlowPlacement } from './layers'
+import type { ElementCopyClaim } from '../../shared/frameCopy'
 import type { Interaction } from '../../shared/prototype'
 import type { TextFormatCommand } from './richText'
 import type {
@@ -228,12 +229,21 @@ function listen() {
     const message = frameMessage(ev.data)
     if (!message) return
     if (message.type === 'doop:frame-updated' || message.type === 'doop:text-selection') {
-      const listeners = message.type === 'doop:frame-updated' ? changeListeners : selectionListeners
+      const updated = message.type === 'doop:frame-updated'
+      const listeners = updated ? changeListeners : selectionListeners
       for (const [frameId, win] of windows) {
-        if (ev.source === win) listeners.get(frameId)?.forEach((cb) => cb())
+        if (ev.source !== win) continue
+        listeners.get(frameId)?.forEach((cb) => cb())
+        if (updated) tellShown(frameId)
       }
     } else if ('reqId' in message && typeof message.reqId === 'number' && message.type !== 'doop:settle-result') {
       finishRequest(ev.source, message.type, message.reqId, message)
+      if (message.type === 'doop:html-result' && !message.outdated) {
+        for (const [frameId, win] of windows) {
+          if (ev.source !== win) continue
+          changeListeners.get(frameId)?.forEach((cb) => cb())
+        }
+      }
     }
     /* a subscription dropped by an earlier handler hears nothing more */
     for (const sub of [...subscriptions]) {
@@ -297,12 +307,32 @@ export function unregisterFrameWindow(frameId: string, win: Window) {
   if (windows.get(frameId) !== win) return
   windows.delete(frameId)
   shownDocuments.delete(frameId)
+  pendingElementCopies.delete(frameId)
+}
+
+/* One-shot element copy claim for the next `doop:edited` save arriving from a frame's runtime
+   (e.g. a free-position ⌥-drag copy committed through `styleGesture`). */
+const pendingElementCopies = new Map<string, ElementCopyClaim>()
+
+export function notePendingElementCopy(frameId: string, claim: ElementCopyClaim) {
+  pendingElementCopies.set(frameId, claim)
+}
+
+export function clearPendingElementCopy(frameId: string, claim?: ElementCopyClaim) {
+  if (!claim || pendingElementCopies.get(frameId) === claim) pendingElementCopies.delete(frameId)
+}
+
+export function consumePendingElementCopy(frameId: string): ElementCopyClaim | undefined {
+  const claim = pendingElementCopies.get(frameId)
+  if (claim) pendingElementCopies.delete(frameId)
+  return claim
 }
 
 /* The HTML each frame's runtime has acknowledged showing; absent while a
    newer document is still on its way there. */
 const shownDocuments = new Map<string, string>()
 const documentListeners = new Map<string, Set<() => void>>()
+const shownListeners = new Map<string, Set<() => void>>()
 
 /** Record what the frame's runtime shows: the acknowledged HTML, or null
  *  once a newer document has been posted and not yet acknowledged. */
@@ -310,6 +340,28 @@ export function noteFrameDocument(frameId: string, html: string | null) {
   if (html === null) shownDocuments.delete(frameId)
   else shownDocuments.set(frameId, html)
   documentListeners.get(frameId)?.forEach((cb) => cb())
+  if (html !== null) tellShown(frameId)
+}
+
+function tellShown(frameId: string) {
+  for (const cb of [...(shownListeners.get(frameId) ?? [])]) {
+    if (!shownListeners.get(frameId)?.has(cb)) continue
+    /* an integration package's listener: what it gets wrong stays out of the frame's posting and saving */
+    try {
+      cb()
+    } catch (error) {
+      console.error('[integrations] a frame-shown listener failed:', error)
+    }
+  }
+}
+
+/** Call `cb` each time the runtime of frame `frameId` shows a new document: the latest one posted
+ *  to it acknowledged (a new version of the frame, or the same one composed again since the
+ *  canvas's styles or an integration's data changed), or one the runtime made itself (a person's
+ *  edit in it); and each time the shown document's look changes as it finishes loading (a font,
+ *  image or stylesheet arrived). Only while the frame is mounted. Answers the call that stops it. */
+export function onFrameShown(frameId: string, cb: () => void): () => void {
+  return subscribe(shownListeners, frameId, cb)
 }
 
 /** Resolve true once the frame's runtime shows `html`, false if it does not
@@ -347,14 +399,17 @@ export function onTextSelection(frameId: string, cb: () => void): () => void {
   return subscribe(selectionListeners, frameId, cb)
 }
 
+/* Each subscription is an entry of its own, so two of one callback are two, and its stop ends that
+   entry alone: called again, it finds nothing, and it never drops a set made after its own. */
 function subscribe(listeners: Map<string, Set<() => void>>, frameId: string, cb: () => void): () => void {
   listen()
+  const entry = () => cb()
   const set = listeners.get(frameId) ?? new Set()
-  set.add(cb)
+  set.add(entry)
   listeners.set(frameId, set)
   return () => {
-    set.delete(cb)
-    if (set.size === 0) listeners.delete(frameId)
+    if (!set.delete(entry)) return
+    if (set.size === 0 && listeners.get(frameId) === set) listeners.delete(frameId)
   }
 }
 
@@ -440,6 +495,50 @@ export async function measureElement(
 ): Promise<ElementMeasure | null> {
   const reply = await requestFrame(frameId, 'doop:measure', { selector, x: at.x, y: at.y, selected })
   return reply?.measure ?? null
+}
+
+/**
+ * Whether an element's content fits its box, as the frame shows it now (src/frame-runtime/overflow.ts).
+ *
+ * The content is the element's text, line by line, and its media (`img`, `svg`, `video`, `canvas`,
+ * `iframe`, `embed`, `object` and form fields, each by its box); a media element is its own
+ * content. Text a stylesheet adds (`::before`, `::after`), a form field's value and anything at
+ * `visibility: hidden` are not measured, and an element not laid out (`display: none`) has nothing
+ * to overflow.
+ *
+ * Content overflows when it reaches more than a pixel past the padding box of a box it sits in: the
+ * element's own, the boxes between the content and the element, and the boxes around the element up
+ * to `body`. An element with no box of its own (inline, `display: contents`) is held to the box it
+ * sits in, so a label `span` runs past its button. A line of text counts as tall as its line height,
+ * so a heading set solid (`line-height: 1`), whose glyphs reach past its box, fits. Not counted:
+ * - a box that scrolls on an axis (`overflow: auto` or `scroll`) holds everything inside it on that
+ *   axis, and the boxes around it are not asked;
+ * - an element placed on purpose (absolutely or fixed positioned, floated, or moved by a transform,
+ *   `translate`, `rotate` or `scale`) is held to its own box only, so a badge may overhang its avatar.
+ *
+ * A turned element is measured by its bounds.
+ */
+export interface ElementOverflow {
+  overflows: boolean
+  /** some of the content is hidden rather than painted past the box: cut off by a box that hides its
+   *  overflow (`overflow: hidden` or `clip`), or replaced by its line's `text-overflow` ellipsis, which
+   *  counts at any amount past the box's content edge, since the ellipsis shows at any amount */
+  clipped: boolean
+  /** how far past, in design px, the content reaches across (x) and down (y); 0 on an axis where it fits */
+  x: number
+  y: number
+}
+
+/** For each element id (a `data-doop-id` value), whether that element's content fits its box
+ *  (`ElementOverflow`), or null when no element in the frame carries the id. The first element
+ *  carrying an id answers for it, as a link to it does. Null as a whole when the frame is not
+ *  mounted or does not answer. */
+export async function measureOverflow(
+  frameId: string,
+  elementIds: string[],
+): Promise<Record<string, ElementOverflow | null> | null> {
+  const reply = await requestFrame(frameId, 'doop:overflow', { ids: elementIds })
+  return reply?.overflow ?? null
 }
 
 /** Computed properties of the element, or null when the selector no longer resolves. */

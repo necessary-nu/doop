@@ -52,3 +52,7 @@ lists every file in this folder.
 - [storybook-import.md](storybook-import.md) - Storybook import: a team's real components from its
   published Storybook (or, through the CLI, one on localhost) as Doop components with variants as
   CSS, tokens light and dark and fonts in the library; sync, fidelity check, REST, MCP and CLI.
+- [integration-packages.md](integration-packages.md) - Integration packages: prebuilt, trusted
+  integrations a self-hosting operator mounts and loads at boot into the built-ins' registries; the
+  package format, server and browser loading, the server and client APIs, the new hooks (lifecycle,
+  room data, UI slots, frame composition), automation steps and the types package.

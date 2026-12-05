@@ -120,18 +120,18 @@ describe.each([
   }
 
   it(lean ? 'stores a frame’s source' : 'stores the composed document', () => {
-    const { page, canvasId } = start()
+    const { page } = start()
     const stored = html(page.id)
     expect(stored).toContain(`${DOOP_ATTR.instance}=`)
     for (const mark of [DOOP_ATTR.tokens, DOOP_ATTR.componentCss]) expect(stored.includes(mark)).toBe(!lean)
     /* what is rendered is the same document either way */
-    const composed = composedHtml(canvasId, stored)
+    const composed = composedHtml(page, stored)
     expect(composed).toContain(`<style ${DOOP_ATTR.tokens}>`)
     expect(composed).toMatch(new RegExp(`<style ${DOOP_ATTR.componentCss}="[^"]+">[^<]*color: var\\(--brand\\)`))
     /* --brand is named only by the Button's rules */
     expect(composed).toMatch(/--brand:blue/)
     if (!lean) expect(composed).toBe(stored)
-    expect(sourceHtml(canvasId, composed)).toBe(sourceHtml(canvasId, stored))
+    expect(sourceHtml(page, composed)).toBe(sourceHtml(page, stored))
   })
 
   it(
@@ -154,7 +154,7 @@ describe.each([
         expect(store.getFrame(page.id)!.updatedAt).toBeGreaterThan(before.page)
         expect(html(page.id)).toContain('--ink:hotpink')
       }
-      expect(composedHtml(canvasId, html(page.id))).toContain('--ink:hotpink')
+      expect(composedHtml(page, html(page.id))).toContain('--ink:hotpink')
       /* a render made before the change is not served as current, written or not; one of
          a frame that does not name the token still is */
       expect(rendered.current()).toBe(false)
@@ -168,14 +168,14 @@ describe.each([
     expect(frameUpdates()).toContain(page.id)
     expect(frameUpdates()).not.toContain(plain.id)
     expect(html(page.id)).toContain('color:var(--text)')
-    expect(composedHtml(canvasId, html(page.id))).toContain('--text:#111')
+    expect(composedHtml(page, html(page.id))).toContain('--text:#111')
   })
 
   it('a token rename reaches the stylesheet a component composes into the frames using it', () => {
     const { canvasId, page, button } = start()
     actions.setTokens(canvasId, [{ name: '--brand', newName: '--accent' }], human)
     expect(store.getComponents(canvasId).find((def) => def.id === button.id)!.css).toContain('var(--accent)')
-    const composed = composedHtml(canvasId, html(page.id))
+    const composed = composedHtml(page, html(page.id))
     expect(composed).toMatch(new RegExp(`<style ${DOOP_ATTR.componentCss}="[^"]+">[^<]*color: var\\(--accent\\)`))
     expect(composed).toContain('--accent:blue')
     expect(composed).not.toContain('--brand')
@@ -194,7 +194,7 @@ describe.each([
       await propagation.whenCanvasIdle(canvasId)
       expect(sent.map((msg) => msg.type)).toContain('component')
       expect(store.getComponents(canvasId).find((def) => def.id === button.id)!.css).toContain('12px')
-      expect(composedHtml(canvasId, html(page.id))).toContain('padding: 12px')
+      expect(composedHtml(page, html(page.id))).toContain('padding: 12px')
       if (lean) {
         expect(frameUpdates()).toEqual([main.id])
         expect(store.getFrame(page.id)!.updatedAt).toBe(before)
@@ -235,7 +235,7 @@ describe.each([
   it('a pinned reference is a document of its own', () => {
     const { canvasId, page } = start()
     const reference = actions.pinReference(canvasId, page.id, human)!
-    expect(reference.html).toBe(composedHtml(canvasId, html(page.id)))
+    expect(reference.html).toBe(composedHtml(page, html(page.id)))
     actions.setTokens(canvasId, [{ name: '--ink', value: 'hotpink' }], human)
     /* it keeps the values it was pinned with */
     expect(store.getReferences(canvasId)[0]!.html).toContain('--ink:#111')
@@ -272,17 +272,17 @@ describe('a canvas holding frames of both forms', () => {
   it('composes an old stored frame and a lean one to the same styles, through every change', async () => {
     const { canvasId, page, twin, main } = mixed()
     const same = () =>
-      expect(blocks(composedHtml(canvasId, html(page.id)))).toEqual(blocks(composedHtml(canvasId, html(twin.id))))
+      expect(blocks(composedHtml(page, html(page.id)))).toEqual(blocks(composedHtml(twin, html(twin.id))))
     same()
     actions.setTokens(canvasId, [{ name: '--ink', value: 'hotpink' }], human)
     same()
-    expect(composedHtml(canvasId, html(page.id))).toContain('--ink:hotpink')
+    expect(composedHtml(page, html(page.id))).toContain('--ink:hotpink')
     restyleMain(main.id, '20px')
     await propagation.whenCanvasIdle(canvasId)
     same()
-    expect(composedHtml(canvasId, html(page.id))).toContain('padding: 20px')
+    expect(composedHtml(page, html(page.id))).toContain('padding: 20px')
     /* the stale blocks were replaced, not added to */
-    expect(composedHtml(canvasId, html(page.id)).match(new RegExp(DOOP_ATTR.tokens, 'g'))).toHaveLength(1)
+    expect(composedHtml(page, html(page.id)).match(new RegExp(DOOP_ATTR.tokens, 'g'))).toHaveLength(1)
   })
 
   it('leaves the old stored frame unwritten when only shared styles change', async () => {

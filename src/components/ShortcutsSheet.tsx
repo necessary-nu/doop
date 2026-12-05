@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { useT } from '../lib/i18n'
 import { TOOLS } from '../lib/tools'
 import { boundOn, chordHint } from '../lib/actions/chords'
-import { ACTIONS, MENUS } from '../lib/actions/registry'
+import { actionLabel, canvasActions, MENUS } from '../lib/actions/registry'
 import { Kbd } from './ui/kbd'
 import { Modal, ModalTitle } from './ui/modal'
 import { SearchField } from './ui/search-field'
@@ -22,11 +22,13 @@ export function ShortcutsSheet({ onClose }: { onClose: () => void }) {
     ...MENUS.map((menu) => ({
       id: menu.id,
       label: t(menu.label),
-      rows: ACTIONS.filter((a) => a.menu === menu.id && a.keys?.some((k) => boundOn(k))).map((a) => ({
-        id: a.id,
-        label: t(a.label),
-        hints: a.keys!.filter((k) => boundOn(k)).map((k) => chordHint(k)),
-      })),
+      rows: canvasActions()
+        .filter((a) => a.menu === menu.id && a.keys?.some((k) => boundOn(k)))
+        .map((a) => ({
+          id: a.id,
+          label: actionLabel(a, t),
+          hints: a.keys!.filter((k) => boundOn(k)).map((k) => chordHint(k)),
+        })),
     })),
   ]
     .map((g) => ({ ...g, rows: g.rows.filter((r) => !q || r.label.toLowerCase().includes(q)) }))
@@ -57,8 +59,8 @@ export function ShortcutsSheet({ onClose }: { onClose: () => void }) {
                 {group.rows.map((row) => (
                   <li key={row.id} className="flex items-center gap-2 py-1 text-body text-ink">
                     <span className="min-w-0 flex-1 truncate">{row.label}</span>
-                    {row.hints.map((hint) => (
-                      <Kbd key={hint} className="px-1.5">
+                    {row.hints.map((hint, i) => (
+                      <Kbd key={`${hint}-${i}`} className="px-1.5">
                         {hint}
                       </Kbd>
                     ))}

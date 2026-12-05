@@ -86,7 +86,14 @@ private val specialists=listOf("ux" to "UX Lead","copy" to "Copywriter","brand" 
                         Tool("Paste",DoopIcons.ContentPaste,model.canEdit && !actionBusy) {runAction {SelectionActions.paste(context,model)}}
                         Tool("Duplicate selection",DoopIcons.CopyAll,selection!=null && model.canEdit && !selection.locked && !actionBusy) {
                             val f=selection!!;val e=model.element
-                            runAction {if(e==null) model.addFrame(f) else model.patchFrame(f,obj("html" to SelectionActions.edit(context,f,e,"duplicate")))}
+                            runAction {
+                                if(e==null) model.addFrame(f) else {
+                                    val edited=SelectionActions.editWithIds(context,f,e,"duplicate")
+                                    val patch=obj("html" to edited.html)
+                                    SelectionActions.copiedElementsPatch("duplicate",f.id,edited.copiedIds)?.let { patch.put("copiedElements",it) }
+                                    model.patchFrame(f,patch)
+                                }
+                            }
                         }
                         Tool("Delete selection",DoopIcons.DeleteOutline,selection!=null && model.canEdit && !selection.locked && !actionBusy) {deleting=selection!! to model.element}
                         Tool("Export selection",DoopIcons.IosShare,selection!=null && !actionBusy) {panel="export"}
@@ -192,7 +199,14 @@ private val specialists=listOf("ux" to "UX Lead","copy" to "Copywriter","brand" 
 @Composable private fun FrameInspector(model:CanvasModel,original:Frame,onDismiss:()->Unit) {
     var name by rememberSaveable(original.id) {mutableStateOf(original.name)};var width by rememberSaveable(original.id) {mutableStateOf(original.width.toInt().toString())}
     var height by rememberSaveable(original.id) {mutableStateOf(original.height.toInt().toString())};var html by remember(original.id) {mutableStateOf(original.html)}
+    var sourceHtml by remember(original.id) {mutableStateOf(original.html)};var loadingSource by remember(original.id) {mutableStateOf(true)}
+    var hasPackageOverlay by remember(original.id) {mutableStateOf(false)}
     var busy by remember {mutableStateOf(false)};var error by remember {mutableStateOf<String?>(null)};val scope=rememberCoroutineScope()
+    LaunchedEffect(original.id) {
+        loadingSource=true
+        val source=model.fetchFrameSource(original)
+        sourceHtml=source.html;html=source.html;hasPackageOverlay=source.composed;loadingSource=false
+    }
     ModalBottomSheet(onDismissRequest={if(!busy) onDismiss()},sheetState=rememberModalBottomSheetState(skipPartiallyExpanded=true)) {
         Column(Modifier.fillMaxWidth().imePadding().verticalScroll(rememberScrollState()).padding(20.dp),verticalArrangement=Arrangement.spacedBy(12.dp)) {
             Row(verticalAlignment=Alignment.CenterVertically) {Text("Frame properties",style=MaterialTheme.typography.headlineSmall,modifier=Modifier.weight(1f));TextButton(onClick=onDismiss,enabled=!busy) {Text("Close")}}
@@ -205,7 +219,8 @@ private val specialists=listOf("ux" to "UX Lead","copy" to "Copywriter","brand" 
                 OutlinedTextField(width,{width=it},label={Text("Width")},modifier=Modifier.weight(1f),keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Number),enabled=!original.locked,singleLine=true)
                 OutlinedTextField(height,{height=it},label={Text("Height")},modifier=Modifier.weight(1f),keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Number),enabled=!original.locked,singleLine=true)
             }
-            OutlinedTextField(html,{html=it},label={Text("Frame HTML")},modifier=Modifier.fillMaxWidth().height(280.dp),textStyle=MaterialTheme.typography.bodySmall.copy(fontFamily=FontFamily.Monospace),enabled=!original.locked)
+            OutlinedTextField(html,{html=it},label={Text("Frame HTML")},modifier=Modifier.fillMaxWidth().height(280.dp),textStyle=MaterialTheme.typography.bodySmall.copy(fontFamily=FontFamily.Monospace),enabled=!original.locked && !loadingSource)
+            if(hasPackageOverlay) Text("Editing source HTML. Installed integrations transform the rendered preview.",fontSize=12.sp,color=MaterialTheme.colorScheme.onSurfaceVariant)
             error?.let {Text(it,color=MaterialTheme.colorScheme.error)}
             Button(onClick={busy=true;scope.launch {try {
                 val w=width.toFloatOrNull();val h=height.toFloatOrNull()
@@ -214,10 +229,10 @@ private val specialists=listOf("ux" to "UX Lead","copy" to "Copywriter","brand" 
                 if(name!=original.name) patch.put("name",name)
                 if(w!=original.width) patch.put("width",w)
                 if(h!=original.height) patch.put("height",h)
-                if(html!=original.html) patch.put("html",html)
+                if(html!=sourceHtml) patch.put("html",html)
                 if(patch.length()>0) model.patchFrame(original,patch)
                 onDismiss()
-            } catch(e:Exception) {error=e.message} finally {busy=false}}},enabled=model.canEdit && !original.locked && !busy,modifier=Modifier.fillMaxWidth()) {Text(if(busy) "Saving…" else "Save changes")}
+            } catch(e:Exception) {error=e.message} finally {busy=false}}},enabled=model.canEdit && !original.locked && !busy && !loadingSource,modifier=Modifier.fillMaxWidth()) {Text(if(busy) "Saving…" else "Save changes")}
             if(!original.locked) TextButton(onClick={model.action {model.patchFrame(original,obj("locked" to true));onDismiss()}},enabled=model.canEdit) {Text("Lock frame")}
             Spacer(Modifier.height(16.dp))
         }

@@ -1,4 +1,4 @@
-import { newElementId } from '../../shared/elementId'
+import { isElementId, newElementId } from '../../shared/elementId'
 import { holdsPlaced } from './groupLayout'
 import { DOOP_ATTR } from '../../shared/doopAttrs'
 
@@ -14,6 +14,8 @@ export type LayerKind = 'box' | 'text' | 'image' | 'svg'
 
 export interface LayerNode {
   selector: string
+  /** the element's `data-doop-id`; unset while it wears none */
+  elementId?: string
   tag: string
   /** what the row shows: a text element shows its text, anything else its tag */
   label: string
@@ -181,8 +183,10 @@ function nameOverrides(el: Element): string[] {
 function defaultNode(el: Element): LayerNode {
   const tag = el.tagName.toLowerCase()
   const drawingName = el.hasAttribute(DOOP_ATTR.drawing) ? el.getAttribute('data-name') : null
+  const elementId = el.getAttribute(DOOP_ATTR.id) || undefined
   const base = {
     selector: elementPath(el),
+    ...(elementId === undefined ? {} : { elementId }),
     tag,
     detail: drawingName ? '' : detailOf(el),
     hidden: el.hasAttribute(DOOP_ATTR.hidden),
@@ -271,7 +275,17 @@ export function htmlWithoutLayerNames(html: string): string {
 
 /** The `data-doop-id` the element at `selector` carries, or null. */
 export function elementIdAt(html: string, selector: string): string | null {
-  return find(parse(html), selector)?.getAttribute(DOOP_ATTR.id) ?? null
+  return find(parse(html), selector)?.getAttribute(DOOP_ATTR.id) || null
+}
+
+/** Every valid `data-doop-id` carried by an element in `html`, in document order, deduplicated. */
+export function elementIdsIn(html: string): string[] {
+  const seen = new Set<string>()
+  for (const node of parse(html).querySelectorAll(`[${DOOP_ATTR.id}]`)) {
+    const id = node.getAttribute(DOOP_ATTR.id)
+    if (isElementId(id)) seen.add(id)
+  }
+  return [...seen]
 }
 
 /** An element id no element in `html` carries yet. */
@@ -471,6 +485,11 @@ export function setElementsHidden(html: string, selectors: string[], hidden: boo
   return next
 }
 
+export interface CopiedElementId {
+  fromElementId: string
+  toElementId: string
+}
+
 /** The frame's HTML with a copy of each element inserted right after it,
  *  and the copies' paths in document order; a picked element inside another
  *  picked one is copied with its box. The copies share one id renaming, so
@@ -481,27 +500,38 @@ export function duplicateElements(
   /** an attribute set on every copy's root, such as a carried-style scope:
    *  one value for all, or one per copy in document order */
   mark?: { name: string; value: string | readonly string[] },
-): { html: string; selectors: string[]; renamed: Record<string, string> } | null {
+): { html: string; selectors: string[]; renamed: Record<string, string>; copiedIds: CopiedElementId[] } | null {
   const doc = parse(html)
   const els = findAll(doc, selectors)
   if (!els?.length) return null
   const originals = inDocumentOrder(els)
   const copies = originals.map((el) => el.cloneNode(true) as Element)
-  const renamed = renameIds(doc, copies)
+  const { renamed, copiedIds } = renameIds(doc, copies)
   if (mark)
     copies.forEach((copy, i) => {
       const value = typeof mark.value === 'string' ? mark.value : mark.value[i]
       if (value !== undefined) copy.setAttribute(mark.name, value)
     })
   originals.forEach((el, i) => el.after(copies[i]!))
-  return { html: serialize(doc), selectors: copies.map(elementPath), renamed }
+  return { html: serialize(doc), selectors: copies.map(elementPath), renamed, copiedIds }
+}
+
+/** Rename, in `el` and its descendants, every id `doc` already uses, and
+ *  the references among them — for an element about to enter `doc` from
+ *  another document. Returns the renaming, old id to new, together with the
+ *  `data-doop-id` pairs (`fromElementId` to `toElementId`) for stamped nodes. */
+export function uniqueIdsWithCopies(
+  doc: Document,
+  el: Element,
+): { renamed: Record<string, string>; copiedIds: CopiedElementId[] } {
+  return renameIds(doc, [el], true)
 }
 
 /** Rename, in `el` and its descendants, every id `doc` already uses, and
  *  the references among them — for an element about to enter `doc` from
  *  another document. Returns the renaming, old id to new. */
 export function uniqueIdsIn(doc: Document, el: Element): Record<string, string> {
-  return renameIds(doc, [el], true)
+  return uniqueIdsWithCopies(doc, el).renamed
 }
 
 /** Where a moved element lands relative to its target: as its previous or
@@ -579,13 +609,17 @@ export interface MovedElement {
   selector: string
   /** ids the destination already used, by their new names */
   renamed?: Record<string, string>
+  /** stamped elements copied or moved into the destination, old `data-doop-id` to new */
+  copiedIds?: CopiedElementId[]
 }
 
 /** Insert a clipboard layer as a sibling, keeping ids and SVG references unique. */
 export function insertElement(html: string, selector: string | null, outerHtml: string): MovedElement | null {
   const inserted = insertElements(html, selector, outerHtml)
   const [only, ...more] = inserted?.selectors ?? []
-  return inserted && only && !more.length ? { html: inserted.html, selector: only } : null
+  return inserted && only && !more.length
+    ? { html: inserted.html, selector: only, copiedIds: inserted.copiedIds }
+    : null
 }
 
 /** Insert the clipboard's layers, in order, as siblings after `selector` (or
@@ -595,7 +629,7 @@ export function insertElements(
   html: string,
   selector: string | null,
   outerHtml: string,
-): { html: string; selectors: string[]; renamed: Record<string, string> } | null {
+): { html: string; selectors: string[]; renamed: Record<string, string>; copiedIds: CopiedElementId[] } | null {
   const doc = parse(html)
   const at = selector ? find(doc, selector) : null
   if (selector && (!at || !doc.body.contains(at) || at === doc.body)) return null
@@ -606,7 +640,7 @@ export function insertElements(
   if (!source.children.length) return null
   if ([...source.childNodes].some((node) => node.nodeType === Node.TEXT_NODE && node.textContent?.trim())) return null
   const copies = [...source.children]
-  const renamed = renameIds(doc, copies)
+  const { renamed, copiedIds } = renameIds(doc, copies)
   let after = at
   for (const copy of copies) {
     if (after) after.after(copy)
@@ -617,7 +651,7 @@ export function insertElements(
   const selectors = copies.map(elementPath)
   const reparsed = parse(next)
   if (copies.some((copy, i) => find(reparsed, selectors[i]!)?.outerHTML !== copy.outerHTML)) return null
-  return { html: next, selectors, renamed }
+  return { html: next, selectors, renamed, copiedIds }
 }
 
 /** Put a layer from another frame next to, or into, the target: the markup
@@ -639,7 +673,7 @@ export function placeElement(html: string, target: DropTarget, outerHtml: string
   const [el, ...more] = [...source.children]
   if (!el || more.length) return null
   if ([...source.childNodes].some((node) => node.nodeType === Node.TEXT_NODE && node.textContent?.trim())) return null
-  const renamed = renameIds(doc, [el], true)
+  const { renamed, copiedIds } = renameIds(doc, [el], true)
   if (target.place === 'inside') at.prepend(el)
   else if (target.place === 'before') at.before(el)
   else at.after(el)
@@ -650,7 +684,7 @@ export function placeElement(html: string, target: DropTarget, outerHtml: string
      later siblings out — is no drop, so the whole body has to come back as
      it stands */
   if (parse(next).body.outerHTML !== doc.body.outerHTML) return null
-  return { html: next, selector, renamed }
+  return { html: next, selector, renamed, copiedIds }
 }
 
 /* the neighbouring layer the rail shows: markup that draws nothing is stepped over */
@@ -863,17 +897,56 @@ const URL_REF = /url\(\s*(['"]?)#([^'")\s]+)\1\s*\)/g
  *  to ids outside the copies are left alone. `clashesOnly` renames only the
  *  ids the document already holds, for markup that is moving rather than
  *  copied; the ids it keeps are reserved first, so a renamed one cannot
- *  land on a kept one. Returns the renaming, old id to new. */
-function renameIds(doc: Document, copies: Element[], clashesOnly = false): Record<string, string> {
+ *  land on a kept one. Stamped `data-doop-id`s are likewise given a fresh
+ *  `newElementId()` on copy (or on clash during a move) and kept when free on
+ *  a move, returning `{ fromElementId, toElementId }` pairs for integrations. */
+function renameIds(
+  doc: Document,
+  copies: Element[],
+  clashesOnly = false,
+): { renamed: Record<string, string>; copiedIds: CopiedElementId[] } {
   /* a copy is a new element: the comments and links on the original stay
-     the original's (a layer moving in from another frame keeps its id) */
+     the original's, while the copy wears a fresh data-doop-id (a layer moving
+     in from another frame keeps its id while free in the destination) */
+  const copyNodes: Element[] = []
+  const copyNodeSet = new Set<Element>()
   for (const copy of copies) {
     for (const node of [copy, ...copy.querySelectorAll(`[${DOOP_ATTR.id}]`)]) {
-      /* a layer moving in from a duplicated frame can bring an id this
-         document already holds: the element here keeps its comments */
-      const taken = doc.querySelector(`[${DOOP_ATTR.id}="${CSS.escape(node.getAttribute(DOOP_ATTR.id) ?? '')}"]`)
-      if (!clashesOnly || taken) node.removeAttribute(DOOP_ATTR.id)
+      if (copyNodeSet.has(node)) continue
+      copyNodeSet.add(node)
+      copyNodes.push(node)
     }
+  }
+  const usedIds = new Set<string>()
+  for (const node of doc.querySelectorAll(`[${DOOP_ATTR.id}]`)) {
+    if (copyNodeSet.has(node)) continue
+    const id = node.getAttribute(DOOP_ATTR.id)
+    if (id) usedIds.add(id)
+  }
+  if (!clashesOnly) {
+    for (const node of copyNodes) {
+      const id = node.getAttribute(DOOP_ATTR.id)
+      if (id) usedIds.add(id)
+    }
+  }
+  const copiedIds: CopiedElementId[] = []
+  for (const node of copyNodes) {
+    const oldId = node.getAttribute(DOOP_ATTR.id)
+    if (oldId === null) continue
+    if (!isElementId(oldId)) {
+      node.removeAttribute(DOOP_ATTR.id)
+      continue
+    }
+    if (clashesOnly && !usedIds.has(oldId)) {
+      usedIds.add(oldId)
+      copiedIds.push({ fromElementId: oldId, toElementId: oldId })
+      continue
+    }
+    let nextId = newElementId()
+    while (nextId === oldId || usedIds.has(nextId)) nextId = newElementId()
+    node.setAttribute(DOOP_ATTR.id, nextId)
+    usedIds.add(nextId)
+    copiedIds.push({ fromElementId: oldId, toElementId: nextId })
   }
   const renamed = new Map<string, string>()
   const taken = new Set<string>()
@@ -889,7 +962,7 @@ function renameIds(doc: Document, copies: Element[], clashesOnly = false): Recor
     taken.add(next)
     node.id = next
   }
-  if (renamed.size === 0) return {}
+  if (renamed.size === 0) return { renamed: {}, copiedIds }
   const rename = (id: string) => renamed.get(id) ?? id
   for (const node of copies.flatMap((copy) => [copy, ...copy.querySelectorAll('*')])) {
     for (const { name, value } of [...node.attributes]) {
@@ -911,7 +984,7 @@ function renameIds(doc: Document, copies: Element[], clashesOnly = false): Recor
       if (css !== node.textContent) node.textContent = css
     }
   }
-  return Object.fromEntries(renamed)
+  return { renamed: Object.fromEntries(renamed), copiedIds }
 }
 
 /* ---- grouping: ⌘G, ⌥⌘G and ⇧⌘G as markup ---- */
@@ -1163,7 +1236,7 @@ export function replaceElementsWith(
   html: string,
   selectors: string[],
   outerHtml: string,
-): { html: string; selectors: string[]; renamed: Record<string, string> } | null {
+): { html: string; selectors: string[]; renamed: Record<string, string>; copiedIds: CopiedElementId[] } | null {
   const doc = parse(html)
   const found = findAll(doc, selectors)
   if (!found?.length) return null
@@ -1175,12 +1248,12 @@ export function replaceElementsWith(
   if (!source.children.length) return null
   if ([...source.childNodes].some((node) => node.nodeType === Node.TEXT_NODE && node.textContent?.trim())) return null
   const copies = [...source.children]
-  const renamed = renameIds(doc, copies)
+  const { renamed, copiedIds } = renameIds(doc, copies)
   first.before(...copies)
   for (const el of els) el.remove()
   const next = serialize(doc)
   const paths = copies.map(elementPath)
   const reparsed = parse(next)
   if (copies.some((copy, i) => find(reparsed, paths[i]!)?.outerHTML !== copy.outerHTML)) return null
-  return { html: next, selectors: paths, renamed }
+  return { html: next, selectors: paths, renamed, copiedIds }
 }

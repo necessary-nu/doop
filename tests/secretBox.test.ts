@@ -6,7 +6,9 @@ import { fileURLToPath } from 'node:url'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import type { Db } from '../server/db/index.ts'
 import * as schema from '../server/db/schema.ts'
+import { linearInstallations } from '../server/linear/schema.ts'
 import { resealSecrets } from '../server/secretBackfill.ts'
+import { slackInstallations } from '../server/slack/schema.ts'
 import { isSealed, needsReseal, open, seal, sealedKeyId } from '../server/secretBox.ts'
 import { stubEnv, unstubAllEnvs } from './envStub.ts'
 
@@ -128,5 +130,27 @@ describe('sealed columns', () => {
       'sk-two',
     ])
     expect(await resealSecrets(db)).toEqual({ resealed: 0, failed: 0 })
+  })
+
+  it('seals the columns an integration lists for its own tables (sealedColumns) at boot', async () => {
+    stubEnv('SECRETS_ENCRYPTION_KEYS', KEY_B)
+    await client.query(
+      `insert into slack_installations (team_id, user_id, bot_user_id, name, bot_token, connected_at) values ('T1', 'legacy', 'B1', 'Acme', 'xoxb-legacy', 1)`,
+    )
+    await client.query(
+      `insert into linear_installations (organization_id, user_id, app_user_id, name, access_token, refresh_token, expires_at, connected_at) values ('O1', 'legacy', 'A1', 'Acme', 'lin-access', 'lin-refresh', 1, 1)`,
+    )
+    expect(await resealSecrets(db)).toEqual({ resealed: 3, failed: 0 })
+    const slack = await client.query<{ bot_token: string }>('select bot_token from slack_installations')
+    const linear = await client.query<{ access_token: string; refresh_token: string }>(
+      'select access_token, refresh_token from linear_installations',
+    )
+    for (const stored of [slack.rows[0]!.bot_token, linear.rows[0]!.access_token, linear.rows[0]!.refresh_token])
+      expect(sealedKeyId(stored)).toBe('b')
+    expect((await db.select().from(slackInstallations))[0]?.botToken).toBe('xoxb-legacy')
+    expect((await db.select().from(linearInstallations))[0]).toMatchObject({
+      accessToken: 'lin-access',
+      refreshToken: 'lin-refresh',
+    })
   })
 })

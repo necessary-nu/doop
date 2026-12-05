@@ -2,17 +2,25 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { expect, it, vi } from 'vitest'
 import { z } from 'zod'
-import { TOOL_SHAPES, type ToolShape } from '../server/agentToolShapes.ts'
+import { RESIDENT_ONLY_TOOL_NAMES, TOOL_SHAPES, type ToolShape } from '../server/agentToolShapes.ts'
 import { COMPONENT_TOOL_NAMES } from '../server/componentTools.ts'
-import { buildMcpServer } from '../server/mcp.ts'
-import { RESIDENT_TOOL_NAMES, RESIDENT_TOOLS } from '../server/resident.ts'
+import { integrationTools, LISTING_HELPERS } from '../server/integrationTools.ts'
+import { buildMcpServer, doopMcpToolNames } from '../server/mcp.ts'
+import { newRunState, RESIDENT_TOOL_NAMES as DOOP_RESIDENT_TOOL_NAMES, runTools } from '../server/resident.ts'
 
 vi.mock('../server/db/persist.ts', () => ({ saveCanvas: () => {}, saveFrame: () => {}, saveActivity: () => {} }))
 
 /* The resident agents should be able to do whatever an agent connected over
    MCP can do on a canvas. Every MCP tool is either in the resident set under
    the same name, or listed here with the reason it is not: adding an MCP
-   tool without deciding forces this test to fail. */
+   tool without deciding forces this test to fail. The resident set is a run's:
+   Doop's tools and every integration's (server/residentIntegrationTools.ts). */
+
+const RESIDENT_TOOLS = runTools('parity-canvas', { name: 'Doop', kind: 'agent', color: '#000000' }, newRunState())
+const RESIDENT_TOOL_NAMES = RESIDENT_TOOLS.map((tool) => tool.name)
+
+/** The integrations' tools, defined once by their extension's registerMcpTools, which both surfaces capture. */
+const INTEGRATION_TOOL_NAMES = integrationTools(LISTING_HELPERS, []).map((tool) => tool.name)
 
 /** The resident agent does the same thing with differently shaped tools. */
 const EQUIVALENT: Record<string, string[]> = {
@@ -54,13 +62,6 @@ const MISSING = [
   'set_page_background',
   'export_frame',
   'upload_asset',
-  'list_linear_issues', // integration tools, registered by their connections
-  'get_linear_issue',
-  /* a Storybook import is a job a person or a connected agent starts (and the CLI, with an agent
-     key); the resident composes from the components it brought */
-  'list_storybook_components',
-  'import_storybook',
-  'sync_storybook',
 ]
 
 /* A tool both surfaces have takes the same parameters on both, compared by their top-level
@@ -86,6 +87,13 @@ const PARAM_DIFFERENCES: Record<string, { mcp?: string[]; resident?: string[] }>
   get_canvas: { resident: ['canvas_id'] },
   get_tokens: { resident: ['canvas_id'] },
   get_reference: { resident: ['canvas_id'] },
+}
+
+/** A parameter one surface takes on purpose: listed above, or the canvas_id of an integration's tool, which a run
+ *  may leave out for its own canvas (server/residentIntegrationTools.ts) where MCP names one on every call. */
+function differsOnPurpose(tool: string, surface: 'mcp' | 'resident', name: string): boolean {
+  if (PARAM_DIFFERENCES[tool]?.[surface]?.includes(name)) return true
+  return surface === 'resident' && name === 'canvas_id' && INTEGRATION_TOOL_NAMES.includes(tool)
 }
 
 /** Parameters optional over MCP that a resident run must pass. */
@@ -145,6 +153,17 @@ it('keeps the exception lists honest', async () => {
     expect(resident.has(name), `${name} is now a resident tool; drop it from the exceptions`).toBe(false)
   }
   for (const names of Object.values(EQUIVALENT)) for (const name of names) expect(resident.has(name)).toBe(true)
+  const doopMcp = new Set(doopMcpToolNames())
+  expect(DOOP_RESIDENT_TOOL_NAMES.filter((name) => !doopMcp.has(name)).sort()).toEqual(
+    [...RESIDENT_ONLY_TOOL_NAMES].sort(),
+  )
+})
+
+it('gives resident agents every integration tool, under the same name', () => {
+  expect(INTEGRATION_TOOL_NAMES).toEqual(
+    expect.arrayContaining(['list_linear_issues', 'get_linear_issue', 'import_storybook', 'sync_storybook']),
+  )
+  expect(RESIDENT_TOOL_NAMES).toEqual(expect.arrayContaining(INTEGRATION_TOOL_NAMES))
 })
 
 it('gives resident agents the prototype tools', () => {
@@ -153,9 +172,9 @@ it('gives resident agents the prototype tools', () => {
 
 it('gives a tool on both surfaces the same parameters, or records why not', async () => {
   const unaccounted = (await paramDrift()).flatMap(({ tool, mcp, resident }) => [
-    ...mcp.filter((name) => !PARAM_DIFFERENCES[tool]?.mcp?.includes(name)).map((name) => `${tool}.${name} (MCP only)`),
+    ...mcp.filter((name) => !differsOnPurpose(tool, 'mcp', name)).map((name) => `${tool}.${name} (MCP only)`),
     ...resident
-      .filter((name) => !PARAM_DIFFERENCES[tool]?.resident?.includes(name))
+      .filter((name) => !differsOnPurpose(tool, 'resident', name))
       .map((name) => `${tool}.${name} (resident only)`),
   ])
   expect(unaccounted).toEqual([])
@@ -171,7 +190,7 @@ it('keeps the parameter exceptions honest', async () => {
       expect(found?.resident, `${tool}.${name} is no longer resident only`).toContain(name)
   }
   for (const tool of RESIDENT_TOOLS)
-    for (const name of MCP_CALL_CONTEXT.filter((name) => !PARAM_DIFFERENCES[tool.name]?.resident?.includes(name)))
+    for (const name of MCP_CALL_CONTEXT.filter((name) => !differsOnPurpose(tool.name, 'resident', name)))
       expect(paramNames(tool.input_schema), `${tool.name} takes ${name}`).not.toContain(name)
 })
 
@@ -196,7 +215,7 @@ type JsonSchema = { properties?: Record<string, unknown>; required?: string[] }
 it('defines each shared tool once, for both surfaces', async () => {
   const resident = new Set(RESIDENT_TOOL_NAMES)
   const shared = (await mcpToolNames()).filter((name) => resident.has(name))
-  const defined = new Set([...Object.keys(TOOL_SHAPES), ...COMPONENT_TOOL_NAMES])
+  const defined = new Set([...Object.keys(TOOL_SHAPES), ...COMPONENT_TOOL_NAMES, ...INTEGRATION_TOOL_NAMES])
   expect(shared.filter((name) => !defined.has(name))).toEqual([])
   expect(Object.keys(TOOL_SHAPES).filter((name) => !shared.includes(name))).toEqual([])
 })

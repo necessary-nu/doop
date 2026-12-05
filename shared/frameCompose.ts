@@ -23,6 +23,11 @@ import { headSlots } from './htmlSlots.ts'
  *  native apps and older browser bundles expect. */
 export const COMPOSES_HEADER = 'x-doop-composes-frames'
 
+/** With `COMPOSES_HEADER`, the integration packages whose part of a frame the client composes
+ *  itself, their ids joined by commas: the frames in answers carry every other one's part. A
+ *  request without it composes no integration's part. */
+export const COMPOSES_INTEGRATIONS_HEADER = 'x-doop-composes-integrations'
+
 /** What a component contributes to the frames using it. */
 export type SharedComponent = Pick<ComponentDef, 'id' | 'name' | 'template' | 'css' | 'head'>
 

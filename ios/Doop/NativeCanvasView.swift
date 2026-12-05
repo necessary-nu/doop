@@ -1250,26 +1250,51 @@ private struct FrameInspector: View {
     @State private var width = 390.0
     @State private var height = 844.0
     @State private var html = ""
+    @State private var sourceHTML: String?
+    @State private var hasPackageOverlay = false
+    @State private var loadingSource = true
     @State private var error: String?
     @State private var saving = false
     @State private var deleting = false
     var body: some View {
         PanelNavigation("Frame properties", inline: true, cancellable: true,
-                        confirm: { Button(saving ? "Saving…" : "Save", action: save).disabled(saving || model.editingDisabled) }) {
+                        confirm: { Button(saving ? "Saving…" : "Save", action: save).disabled(saving || loadingSource || model.editingDisabled) }) {
             Form {
                 Section("Frame") {
                     TextField("Name", text: $name)
                     HStack { Text("Width"); Spacer(); TextField("Width", value: $width, format: .number).keyboardType(.decimalPad).multilineTextAlignment(.trailing) }
                     HStack { Text("Height"); Spacer(); TextField("Height", value: $height, format: .number).keyboardType(.decimalPad).multilineTextAlignment(.trailing) }
                 }
-                Section("HTML") {
+                Section {
                     TextEditor(text: $html).font(.system(.caption, design: .monospaced)).frame(minHeight: 280)
                         .textInputAutocapitalization(.never).autocorrectionDisabled().accessibilityLabel("Frame HTML")
+                        .disabled(loadingSource)
+                } header: {
+                    Text("HTML")
+                } footer: {
+                    if hasPackageOverlay {
+                        Text("Editing source HTML. Installed integrations transform the rendered preview.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                 }
                 if let error { Section { Text(error).foregroundStyle(.red) } }
                 Section { Button("Delete frame", role: .destructive) { deleting = true }.disabled(model.editingDisabled) }
             }
-            .onAppear { name = original.name; width = original.width; height = original.height; html = original.html }
+            .task(id: original.id) {
+                name = original.name; width = original.width; height = original.height; html = original.html
+                sourceHTML = nil; hasPackageOverlay = false; loadingSource = true
+                let loaded = await model.fetchFrameSource(original.id)
+                guard !Task.isCancelled else { return }
+                if let loaded {
+                    if html == original.html { html = loaded.html }
+                    sourceHTML = loaded.html
+                    hasPackageOverlay = loaded.composed == true
+                } else {
+                    sourceHTML = original.html
+                    hasPackageOverlay = false
+                }
+                loadingSource = false
+            }
             .confirmationDialog("Delete this frame?", isPresented: $deleting, titleVisibility: .visible) {
                 Button("Delete", role: .destructive) { Task { do { try await model.deleteFrame(original.id); close() } catch { self.error = error.localizedDescription } } }
             }
@@ -1284,7 +1309,7 @@ private struct FrameInspector: View {
         if name != original.name { patch["name"] = name }
         if width != original.width { patch["width"] = width }
         if height != original.height { patch["height"] = height }
-        if html != original.html {
+        if html != (sourceHTML ?? original.html) {
             guard current.html == original.html else { error = "This frame was edited by a collaborator. Close and reopen properties before changing its HTML."; return }
             patch["html"] = html
         }

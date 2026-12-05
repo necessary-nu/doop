@@ -1,5 +1,7 @@
 import { nanoid } from 'nanoid'
 import * as actions from '../actions.ts'
+import { untraced } from '../frameWriteTrace.ts'
+import { detached } from '../journal.ts'
 import { STORYBOOK_WORKER, type StorybookRunResult } from '../../shared/storybookSource.ts'
 import { runStorybookImport, summarize, type StorybookImportInput } from './importer.ts'
 
@@ -53,32 +55,36 @@ export function startStorybookJob(input: Omit<StorybookImportInput, 'onProgress'
     finished: Promise.resolve(),
   }
   jobs.set(job.id, job)
-  job.finished = runStorybookImport({
-    ...input,
-    onProgress: (status, done, total) => {
-      job.progress = { status, done, total }
-      actions.advanceProgressTask(input.canvasId, task.id, { status, done, total })
-    },
-  })
-    .then((result) => {
-      job.result = result
-      job.state = 'done'
-      const landed = result.components.some((component) =>
-        ['created', 'updated', 'unchanged'].includes(component.outcome),
-      )
-      actions.finishProgressTask(input.canvasId, task.id, { status: summarize(result), failed: !landed })
-    })
-    .catch((error: unknown) => {
-      job.error = error instanceof Error ? error.message : String(error)
-      job.state = 'failed'
-      actions.finishProgressTask(input.canvasId, task.id, {
-        status: `Storybook import failed — ${job.error}`,
-        failed: true,
+  job.finished = detached(() =>
+    untraced(() =>
+      runStorybookImport({
+        ...input,
+        onProgress: (status, done, total) => {
+          job.progress = { status, done, total }
+          actions.advanceProgressTask(input.canvasId, task.id, { status, done, total })
+        },
       })
-    })
-    .finally(() => {
-      setTimeout(() => jobs.delete(job.id), KEEP_FINISHED_MS).unref?.()
-    })
+        .then((result) => {
+          job.result = result
+          job.state = 'done'
+          const landed = result.components.some((component) =>
+            ['created', 'updated', 'unchanged'].includes(component.outcome),
+          )
+          actions.finishProgressTask(input.canvasId, task.id, { status: summarize(result), failed: !landed })
+        })
+        .catch((error: unknown) => {
+          job.error = error instanceof Error ? error.message : String(error)
+          job.state = 'failed'
+          actions.finishProgressTask(input.canvasId, task.id, {
+            status: `Storybook import failed — ${job.error}`,
+            failed: true,
+          })
+        })
+        .finally(() => {
+          setTimeout(() => jobs.delete(job.id), KEEP_FINISHED_MS).unref?.()
+        }),
+    ),
+  )
   return job
 }
 

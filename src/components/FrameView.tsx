@@ -25,6 +25,7 @@ import { loadPathEdit, type PathEditSource } from '../lib/pathEditing'
 import { currentPageCanvas } from '../lib/pages'
 import {
   askFrameWindow,
+  consumePendingElementCopy,
   finishFrameSettle,
   noteFrameDocument,
   onFrameMessage,
@@ -69,6 +70,7 @@ import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger } 
 import { posthog } from '../lib/posthog'
 import { isResidentLimit } from './TeamAllowance'
 import { CommentComposer, CommentPin, CommentThread } from './CommentPopovers'
+import { FrameMarkers } from './FrameMarkers'
 import { PixelGrid } from './PixelGrid'
 import { FRAME_COMMENT_SELECTOR, isElementComment, isFrameComment, elementCommentPosition } from '../../shared/comments'
 import { elementIdSelector } from '../../shared/elementId'
@@ -97,7 +99,15 @@ import { sizeLabel, type ResizeHandle } from '../lib/elementResize'
 import { withFontFaces } from '../../shared/fonts'
 import { withWebFontLinks } from '../../shared/webFonts'
 import { DOOP_ATTR } from '../../shared/doopAttrs'
-import { composeFrame, frameSource, useComposedFrame } from '@/lib/frameCompose'
+import {
+  canvasSource,
+  composeCanvasStyles,
+  composeFrameWithShared,
+  frameSource,
+  IntegrationStripError,
+  useComposedFrame,
+} from '@/lib/frameCompose'
+import { sameDocument } from '@/lib/sameDocument'
 import { canvasFonts } from '../lib/customFonts'
 import { t as translate, useT } from '../lib/i18n'
 
@@ -942,6 +952,8 @@ export const FrameView = memo(function FrameView({
                 html: srcFrame.html,
                 ...(srcFrame.rotation ? { rotation: srcFrame.rotation } : {}),
                 ...rect,
+                /* a copy, as ⌘D makes one: an integration's data for the original can follow it */
+                copiedFrom: { frameId: srcFrame.id, reason: 'frame' },
               }),
             ),
           ).then((results) => {
@@ -1160,8 +1172,9 @@ export const FrameView = memo(function FrameView({
 
   const html = useThrottledValue(frame.html, 150)
   /* the store holds the frame's source: the canvas's component stylesheets and token
-     values are composed in here, so they follow the store with no frame update */
-  const { html: composed, shared } = useComposedFrame(html, { partial: !!stream })
+     values, and the integrations' parts, are composed in here, so they follow the store and
+     the integrations' data with no frame update */
+  const { html: composed, shared } = useComposedFrame(html, frame.id, { partial: !!stream })
   const remoteEditor = editors[0]
 
   /* The iframe loads a bootstrap once; HTML is posted in and DOM-morphed in
@@ -1176,6 +1189,9 @@ export const FrameView = memo(function FrameView({
   const [runtimeDocument, setRuntimeDocument] = useState<{ html: string; request: number } | null>(null)
   /* the markup the document last showed, superseded posts included */
   const [shownHtml, setShownHtml] = useState<string | null>(null)
+  /* bumped when the runtime shows an edit that was not saved: the post effect sends the stored
+     document back in (`showStored`) */
+  const [storedRequest, setStoredRequest] = useState(0)
   /* the dragged image's stand-in: while dragging, then until the document
      shows the markup the release wrote; markup no release wrote (a refused
      save, a peer's edit) ends it */
@@ -1356,7 +1372,7 @@ export const FrameView = memo(function FrameView({
     return () => {
       cancelled = true
     }
-  }, [runtimeReady, html, composed, shared, frame.html, frame.id, editing, suspendPost])
+  }, [runtimeReady, html, composed, shared, frame.html, frame.id, editing, suspendPost, storedRequest])
 
   /* ---- element comments ---- */
   const frameComments = useStore((s) => s.comments).filter((c) => c.frameId === frame.id)
@@ -2113,29 +2129,68 @@ export const FrameView = memo(function FrameView({
   /* serialized edits stream out of the iframe; save through the human path */
   useEffect(() => {
     function saveEdited(serialized: string, discrete: boolean, edit: number | null) {
+      const copiedElements = consumePendingElementCopy(frame.id)
       if (ephemeralFrames.has(frame.id)) return
       /* the runtime's document carries what was composed into it (component stylesheets,
-         token values): the store, the undo history and the server get its source */
-      const edited = frameSource(serialized)
-      // The runtime already has this document. Echoing it through the HTML
-      // throttle can overwrite a newer style edit still waiting to save.
-      localHtml.current = edited
-      setRuntimeDocument({ html: edited, request: ++htmlRequest.current })
-      setShownHtml(edited)
-      noteFrameDocument(frame.id, edited)
+         token values, the integrations' parts): the store, the undo history and the server get
+         its source, and an integration that finds the person's edit inside its part records it.
+         One that cannot take its part out refuses the save: sent, its part would be the design */
+      let edited: string
+      try {
+        edited = frameSource(serialized, frame.id)
+      } catch (error) {
+        if (!(error instanceof IntegrationStripError)) throw error
+        useStore.getState().pushNotice(error.message)
+        showStored()
+        return
+      }
       /* a newly used library font brings its @font-face along, a hosted one
          its stylesheet link; the saved
          document then differs from the runtime's, so the post effect sends
          it back in and the face loads at once */
       const library = canvasFonts()
-      /* the font scan reads the composed document, so a family named through a font
-         token or a component's rules is seen; only the faces stay in the source */
-      const html = frameSource(withWebFontLinks(withFontFaces(composeFrame(edited), library), library))
-      savedEdit.current = html !== edited && edit !== null ? { html, edit } : null
+      /* the font scan reads the document as the canvas composes it, so a family named through
+         a font token or a component's rules is seen; only the faces stay in the source */
+      const html = canvasSource(withWebFontLinks(withFontFaces(composeCanvasStyles(edited), library), library))
       const before = useStore.getState().canvas?.frames.find((f) => f.id === frame.id)?.html
+      /* the stored source over again (an edit inside what an integration composed in, which its
+         strip took out; an edit that changed nothing): nothing is saved, so no version, no
+         sign-off change and no author */
+      const unchanged = before !== undefined && sameDocument(html, before)
+      /* the runtime shows what the stored document composed does not (an edit inside an integration's
+         part that its strip took out without keeping it): nothing of it is saved, so the frame goes
+         back to what is stored. One that kept the edit as its data composes it in already */
+      const liveComposed = unchanged ? composeFrameWithShared(before, frame.id) : null
+      if (liveComposed && !sameDocument(serialized, liveComposed.html)) {
+        showStored()
+        return
+      }
+      /* what the store holds once this save is made, and the source of what the runtime shows:
+         the stored frame, unless the save would have added to it (a font face the store's copy
+         has from an earlier save, which the post effect has yet to send) */
+      const saved = unchanged ? before : html
+      const shown = unchanged && html === edited ? before : edited
+      // The runtime already has this document. Echoing it through the HTML
+      // throttle can overwrite a newer style edit still waiting to save.
+      localHtml.current = shown
+      if (liveComposed) shownShared.current = liveComposed.shared
+      else if (saved === shown) shownShared.current = composeFrameWithShared(shown, frame.id).shared
+      setRuntimeDocument({ html: shown, request: ++htmlRequest.current })
+      setShownHtml(shown)
+      noteFrameDocument(frame.id, shown)
+      savedEdit.current = saved !== shown && edit !== null ? { html: saved, edit } : null
+      if (unchanged) return
       useStore.getState().patchFrameLocal(frame.id, { html })
-      trackSave(api.updateFrame(frame.id, { html }).catch(console.error))
+      trackSave(api.updateFrame(frame.id, { html, ...(copiedElements ? { copiedElements } : {}) }).catch(console.error))
       if (before !== undefined) recordUpdate(frame.id, { html: before }, { html }, discrete)
+    }
+    /* The runtime shows an edit that is not saved (a refused save, an edit an integration's strip
+       took out): the stored document goes back in, composed, through the post effect, which waits
+       for an open text edit to end. */
+    function showStored() {
+      localHtml.current = null
+      savedEdit.current = null
+      setStoredRequest((request) => request + 1)
     }
     saveEditedRef.current = saveEdited
     return onFrameMessage(
@@ -2846,6 +2901,16 @@ export const FrameView = memo(function FrameView({
               />
             )}
 
+            {/* the integration packages' markers, under the comment pins */}
+            <FrameMarkers
+              frameId={frame.id}
+              iframe={iframeRef}
+              ready={runtimeReady}
+              shown={runtimeDocument}
+              html={html}
+              width={frame.width}
+              height={frame.height}
+            />
             {/* element comments: pins + composer, and the text formatting bar
           while editing, all in frame coords. They anchor to the probed
           element normally, and to the actively edited element in edit mode. `data-comment-ui`: the

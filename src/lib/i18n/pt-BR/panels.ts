@@ -327,6 +327,7 @@ export const panels: Catalog['panels'] = {
   importLiveAppBlurb: 'Atrás de um login, de uma VPN ou em localhost.',
   importGithub: 'Repositório do GitHub',
   importGithubBlurb: 'Telas lidas a partir das rotas do repositório.',
+  importStorybookBlurb: 'Seus componentes reais, sempre sincronizados.',
 
   protoScreenGone: 'Essa tela não está mais no canvas',
   protoOverlayGone: 'Essa sobreposição não está mais no canvas',

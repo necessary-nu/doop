@@ -3,6 +3,8 @@ dist
 public/claude-extension
 public/cli
 cli/dist
+integration-api/dist
+integration-api/.emit-*
 data
 data.*/
 desktop/src-tauri/target
@@ -26,3 +28,6 @@ storybook-static/
 
 # Playwright MCP snapshots, logs and screenshots
 .playwright-mcp/
+
+# integration packages a local server loads (DOOP_INTEGRATIONS_DIR)
+/integrations/

@@ -27,9 +27,8 @@ import { forgetPendingConnect, isPendingConnect, parseDesktopConnectLink } from 
 import { safeRelativeTarget } from './safeTarget'
 import { NO_CANVAS, isViewCommand, runViewCommand, syncViewMenu } from './viewMenu'
 import { initAppMenu } from './appMenu'
-import { pressedKey } from './keys'
-import { type Chord, matchesChord } from './actions/chords'
-import { NEW_CANVAS_SHORTCUT } from './actions/registry'
+import { matchesChord } from './actions/chords'
+import { CLOSE_TAB_SHORTCUT, NEW_CANVAS_SHORTCUT, SETTINGS_SHORTCUT, TAB_SHORTCUTS } from './actions/editorKeys'
 import { api } from './api'
 import { posthog } from './posthog'
 
@@ -171,15 +170,9 @@ export function moveTab(id: string, toIndex: number) {
   setTabs(next)
 }
 
-/** ⌘1 (Ctrl+1 elsewhere) goes Home and ⌘2…⌘9 to the open tabs in strip
- *  order, as Figma's desktop app binds them. By physical key, so a layout
- *  that types another character on the digit row still switches. */
-export const TAB_SHORTCUTS: readonly Chord[] = Array.from({ length: 9 }, (_, i) => ({
-  code: `Digit${i + 1}`,
-  mod: true,
-}))
-
-/** Where a tab shortcut goes: '/' for ⌘1, a tab's canvas for ⌘2 onwards.
+/** Where a tab shortcut goes: '/' for ⌘1, a tab's canvas for ⌘2 onwards
+ *  (`TAB_SHORTCUTS`, as Figma's desktop app binds them; by physical key, so a
+ *  layout that types another character on the digit row still switches).
  *  Null when the keys are no tab shortcut or name a tab that isn't open. */
 export function tabShortcutTarget(
   e: Pick<KeyboardEvent, 'key' | 'code' | 'metaKey' | 'ctrlKey' | 'altKey' | 'shiftKey'>,
@@ -192,10 +185,6 @@ export function tabShortcutTarget(
   const tab = tabs[slot - 1]
   return tab ? `/c/${tab.id}` : null
 }
-
-/** ⌘, (Ctrl+, elsewhere) opens Settings, as every Mac app and most desktop
- *  apps on Windows and Linux bind it. By physical key, like the tab chords. */
-const SETTINGS_SHORTCUT: Chord = { code: 'Comma', mod: true }
 
 /** Where a shell-wide shortcut goes: a tab (tabShortcutTarget) or Settings.
  *  Null when the keys are neither. */
@@ -453,6 +442,8 @@ export function initDesktopShell() {
     (e) => {
       if (matchesChord(e, NEW_CANVAS_SHORTCUT)) {
         e.preventDefault()
+        /* the shell's alone: no command or handler on the page hears it too (editorKeys.ts) */
+        e.stopPropagation()
         /* a held key makes one canvas */
         if (!e.repeat) newCanvasFromShortcut()
         return
@@ -460,12 +451,13 @@ export function initDesktopShell() {
       const target = shellShortcutTarget(e, useTabs.getState().tabs)
       if (target === null) return
       e.preventDefault()
+      e.stopPropagation()
       if (target !== location.pathname) navigate(target)
     },
     true,
   )
   document.addEventListener('keydown', (e) => {
-    if (pressedKey(e) !== 'w' || !(e.metaKey || e.ctrlKey) || e.shiftKey || e.altKey) return
+    if (!matchesChord(e, CLOSE_TAB_SHORTCUT)) return
     e.preventDefault()
     closeActiveTab()
   })

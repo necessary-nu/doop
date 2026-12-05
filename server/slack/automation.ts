@@ -1,9 +1,38 @@
-import type { SlackStep } from '../../shared/automations.ts'
+import { z } from 'zod'
+import { MAX_PROMPT, type IntegrationStep } from '../../shared/automations.ts'
 import { AutomationPullError } from '../extensions.ts'
 import { getInstallation } from './oauth.ts'
 import { postedMessage, slackApi, SlackError } from './client.ts'
 
-export async function postAutomationMessage(step: SlackStep, ownerId: string, context: string) {
+/** Text as a saved step keeps it: trimmed and clipped, '' for anything else, a missing field included (optional, since
+ *  zod 4 refuses a missing key before a transform sees it). */
+const text = (max: number) =>
+  z
+    .unknown()
+    .optional()
+    .transform((v) => (typeof v === 'string' ? v.trim().slice(0, max) : ''))
+
+/** A Slack step's own fields: the channel it posts to and the message. */
+const slackStepFields = z.object({ channelId: text(100), message: text(MAX_PROMPT) })
+
+type SlackStep = IntegrationStep & z.output<typeof slackStepFields>
+
+function slackStep(step: IntegrationStep): SlackStep {
+  return { ...step, ...slackStepFields.parse(step) }
+}
+
+export const slackAutomationStep = {
+  schema: slackStepFields,
+  incomplete(saved: IntegrationStep): string | undefined {
+    const step = slackStep(saved)
+    if (!/^[CG][A-Z0-9]+$/.test(step.channelId)) return 'Enter a Slack channel ID'
+    if (!step.message) return 'Write a Slack message'
+    return undefined
+  },
+}
+
+export async function postAutomationMessage(saved: IntegrationStep, ownerId: string, context: string) {
+  const step = slackStep(saved)
   const installation = await getInstallation(ownerId)
   if (!installation) throw new AutomationPullError('Connect Slack in Integrations first.', 'reconnect')
   try {

@@ -1,3 +1,4 @@
+import type Anthropic from '@anthropic-ai/sdk'
 import { z } from 'zod'
 import { keyed } from '../shared/schemaFields.ts'
 import { AGENT_IDEA_CATEGORIES, AGENT_ISSUE_CATEGORIES, MAX_AGENT_FEEDBACK_CHARS } from '../shared/agentFeedback.ts'
@@ -10,6 +11,7 @@ import { MAX_GUIDELINE_CHARS, MAX_GUIDELINE_TITLE_CHARS } from './actions.ts'
 import { BACKGROUND_SLOTS, BACKGROUND_STYLES, BACKGROUND_TONES } from './backgrounds.ts'
 import { FIT_AXES, FIT_ON } from './frameFit.ts'
 import { IMAGE_ASPECTS, IMAGE_QUALITIES } from './imageGen.ts'
+import { plainWording } from './zodWording.ts'
 
 /**
  * The parameters of every tool that MCP agents (server/mcp.ts) and the Doop Agent (server/resident.ts) both call,
@@ -17,7 +19,9 @@ import { IMAGE_ASPECTS, IMAGE_QUALITIES } from './imageGen.ts'
  * agent_name); the Doop Agent sends the same shape as JSON Schema (`SHARED_PARAMETERS` in resident.ts), with its
  * own wording only where a run gives a parameter another meaning (a page from its page list, not get_canvas).
  * Tool descriptions stay with each surface. The component tools keep their shapes beside their handlers
- * (componentTools.ts); tests/agentToolParity.test.ts holds both surfaces to these.
+ * (componentTools.ts); tests/agentToolParity.test.ts holds both surfaces to these. How a run is shown a tool's
+ * parameters and has its calls checked against them (`jsonSchemaOf`, `checkedCall`) is here too, for Doop's tools and
+ * the integrations' alike (server/residentIntegrationTools.ts).
  */
 
 /** A tool's parameters by name: what MCP registers and the Doop Agent turns into an object schema. */
@@ -289,3 +293,60 @@ export const TOOL_SHAPES = {
 } satisfies Record<string, ToolShape>
 
 export type SharedToolName = keyof typeof TOOL_SHAPES
+
+/** Tools offered only to the Doop Agent (not over MCP): held alongside MCP's own tools so an integration tool cannot
+ *  collide with a Doop tool on either surface. Held honest by tests/agentToolParity.test.ts. */
+export const RESIDENT_ONLY_TOOL_NAMES = [
+  'get_frame_html',
+  'begin_frame_rewrite',
+  'append_frame_rewrite',
+  'commit_frame_rewrite',
+  'screenshot_frame',
+  'screenshot_component',
+] as const
+
+/** Parameters as a Doop Agent's model reads them: JSON Schema, converted with the options the MCP SDK converts with
+ *  (`toJsonSchemaCompat` there: zod's own converter, draft 7, the input side of a transform). */
+export function jsonSchemaOf(parameters: z.ZodObject): Anthropic.Tool['input_schema'] {
+  return z.toJSONSchema(parameters, { target: 'draft-7', io: 'input' }) as Anthropic.Tool['input_schema']
+}
+
+/** A value of the wrong type is said once: zod still checks its bounds (a list where text was due is also "too
+ *  short"), which says nothing more to the model that sent it. */
+function withoutBoundsOfWrongTypes(issues: z.core.$ZodIssue[]): z.core.$ZodIssue[] {
+  const at = (issue: z.core.$ZodIssue) => JSON.stringify(issue.path)
+  const wrongTypes = new Set(issues.filter((issue) => issue.code === 'invalid_type').map(at))
+  return issues.filter((issue) => issue.code === 'invalid_type' || !wrongTypes.has(at(issue)))
+}
+
+/**
+ * A Doop Agent's call checked against `parameters`, as an MCP call is before its handler runs: refused with what is
+ * wrong (in the words of server/zodWording.ts), or handed on as the check made it (text trimmed, defaults filled in).
+ * An optional parameter given as null counts as not given: models send null for what they leave out.
+ */
+export async function checkedCall(
+  name: string,
+  parameters: z.ZodObject,
+  given: Record<string, unknown>,
+): Promise<{ ok: true; input: Record<string, unknown> } | { ok: false; error: string }> {
+  const shape: Partial<ToolShape> = parameters.shape
+  const input = { ...given }
+  for (const [key, value] of Object.entries(input)) {
+    const field = Object.hasOwn(shape, key) ? shape[key] : undefined
+    if (value === null && field?.isOptional() && !field.isNullable()) delete input[key]
+  }
+  let checked: Awaited<ReturnType<typeof parameters.safeParseAsync>>
+  try {
+    checked = await parameters.safeParseAsync(input, { error: plainWording })
+  } catch (error) {
+    return {
+      ok: false,
+      error: `Invalid arguments for ${name}: ${error instanceof Error ? error.message : String(error)}`,
+    }
+  }
+  if (checked.success) return { ok: true, input: checked.data }
+  const issues = withoutBoundsOfWrongTypes(checked.error.issues).map(
+    (issue) => `${issue.path.join('.') || 'input'}: ${issue.message}`,
+  )
+  return { ok: false, error: `Invalid arguments for ${name}: ${issues.join('; ')}` }
+}

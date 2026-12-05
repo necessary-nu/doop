@@ -6,6 +6,7 @@ import { takeSideButtons } from '../lib/sideButtons'
 import { MOD_KEY, PRESENT_SHORTCUT_HINT, isControlTarget, isMenuTarget, isTypingTarget, pressedKey } from '../lib/keys'
 import { enterSelection, exitSelection, selectSibling } from '../lib/selectionKeys'
 import { dispatchActionKey, isCanvasChord, setActionHost, type ActionHost } from '../lib/actions/registry'
+import { ARROW_NUDGE, DELETE_KEYS, ESCAPE_KEY, WALK_KEYS } from '../lib/actions/editorKeys'
 import { presentStartFrame } from '../lib/present'
 import { canHideUi, hideUiHinted } from '../lib/hideUi'
 import { connect, disconnect, sendWs } from '../lib/ws'
@@ -47,6 +48,7 @@ import { useCanvasAppBanner } from '../lib/nativeApp'
 import { noteActiveDay } from '../lib/githubStar'
 import { Onboarding } from '../components/Onboarding'
 import { ErrorBoundary } from '../components/ui/error-boundary'
+import { IntegrationBarItems } from '../components/IntegrationSlots'
 import { AccessBanner } from '../components/AccessBanner'
 import { ShareModal } from '../components/ShareModal'
 import { ExportModal } from '../components/ExportModal'
@@ -135,12 +137,6 @@ import { ImportModal } from '../components/import/ImportModal'
    columns flush with each other and the window's edges, and the stage
    itself fills the gap between them, rulers and all. */
 const EDGE = 14
-const ARROW_NUDGE: Record<string, [number, number]> = {
-  ArrowLeft: [-1, 0],
-  ArrowRight: [1, 0],
-  ArrowUp: [0, -1],
-  ArrowDown: [0, 1],
-}
 const LAYERS_W = 264
 const RAIL_W = 40
 const INSPECTOR_W = 244
@@ -403,7 +399,8 @@ export function CanvasPage({
 
   /* the canvas's keyboard: every chord in the action registry (the ⌘K
      palette's commands), then the keys with rules of their own — ⌫, the
-     selection walk on ↩ and Tab, the arrow nudge and Esc */
+     selection walk on ↩ and Tab, the arrow nudge and Esc, from editorKeys.ts,
+     which keeps an integration package's command off them */
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
       const typing = isTypingTarget(e.target)
@@ -430,7 +427,7 @@ export function CanvasPage({
          "back" to some engines (WebKitGTK, the Linux desktop app), and a
          canvas must never leave the page for it. */
       const canEdit = canEditOpenCanvas(useStore.getState())
-      if (e.key === 'Delete' || e.key === 'Backspace') {
+      if (DELETE_KEYS.includes(e.key)) {
         e.preventDefault()
         if (canEdit && !e.repeat) deleteSelection()
       }
@@ -440,7 +437,7 @@ export function CanvasPage({
          ↩ presses and Tab moves focus, as they must. An unhandled key is left
          alone, so Tab still walks the chrome when nothing is selected. */
       const bare = !e.metaKey && !e.ctrlKey && !e.altKey
-      if (bare && !presenting && (e.key === 'Enter' || e.key === 'Tab') && !isControlTarget(e.target)) {
+      if (bare && !presenting && WALK_KEYS.includes(e.key) && !isControlTarget(e.target)) {
         const moved =
           e.key === 'Enter' ? (e.shiftKey ? exitSelection() : enterSelection()) : selectSibling(e.shiftKey ? -1 : 1)
         if (moved) {
@@ -454,7 +451,7 @@ export function CanvasPage({
         if (nudgeSelection(nudge[0] * step, nudge[1] * step)) e.preventDefault()
         return
       }
-      if (e.key === 'Escape') {
+      if (e.key === ESCAPE_KEY) {
         select(null)
         useStore.getState().setFollowing(null)
       }
@@ -950,6 +947,7 @@ export function CanvasPage({
           <LivePresence me={meFace} others={others} onRenameSelf={() => setRenaming(true)} />
         </div>
         <div className="ml-auto flex flex-none items-center gap-2 max-md:hidden">
+          <IntegrationBarItems canvasId={canvasId} />
           {!guest && (
             <BarPill>
               {!readOnly && (

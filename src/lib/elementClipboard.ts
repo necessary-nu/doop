@@ -1,6 +1,6 @@
 import type { Frame } from '../../shared/types'
 import { elementsHtml, insertElements, isElementLocked, replaceElementsWith } from './layers'
-import { isStandalonePick, saveFrameHtml } from './layerEdits'
+import { elementCopyClaimOf, isStandalonePick, saveFrameHtml } from './layerEdits'
 import { copyFrames } from './frameClipboard'
 import { useStore } from './store'
 import { ELEMENT_CLIP_KEY, ELEMENT_CLIP_STYLE_KEY, FRAME_CLIP_KEY } from './clipboardKeys'
@@ -69,7 +69,11 @@ function outermostInOrder(html: string, selectors: string[]): string[] {
     .map(({ selector }) => selector)
 }
 
-type ClipStyles = { frameId: string; css: string; scopes?: string[] }
+type ClipStyles = { frameId?: string; css: string; scopes?: string[] }
+
+function clipSourceFrameId(styles: ClipStyles | null): string | null {
+  return typeof styles?.frameId === 'string' && styles.frameId ? styles.frameId : null
+}
 
 function clipStyles(): ClipStyles | null {
   try {
@@ -104,7 +108,14 @@ export function pasteLayer(frame: Frame, selector: string | null): boolean {
   const pasted = styles
     ? withCarriedCss(inserted.html, renameInCss(rescope(styles.css), inserted.renamed), [...fresh.values()])
     : inserted.html
-  saveFrameHtml(live, pasted)
+  const fromFrameId = clipSourceFrameId(styles)
+  const copiedElements = fromFrameId
+    ? elementCopyClaimOf(
+        'paste',
+        inserted.copiedIds.map((c) => ({ fromFrameId, ...c })),
+      )
+    : undefined
+  saveFrameHtml(live, pasted, copiedElements)
   const store = useStore.getState()
   store.pickElement(null)
   for (const pasted of inserted.selectors) store.toggleElement({ frameId: frame.id, selector: pasted })
@@ -125,7 +136,14 @@ export function replaceWithClip(frame: Frame, selectors: string[]): boolean {
   const pasted = styles
     ? withCarriedCss(replaced.html, renameInCss(rescope(styles.css), replaced.renamed), [...fresh.values()])
     : replaced.html
-  saveFrameHtml(live, pasted)
+  const fromFrameId = clipSourceFrameId(styles)
+  const copiedElements = fromFrameId
+    ? elementCopyClaimOf(
+        'paste',
+        replaced.copiedIds.map((c) => ({ fromFrameId, ...c })),
+      )
+    : undefined
+  saveFrameHtml(live, pasted, copiedElements)
   useStore.getState().pickElements(frame.id, replaced.selectors)
   return true
 }

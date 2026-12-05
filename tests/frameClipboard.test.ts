@@ -137,3 +137,42 @@ describe('multi-frame copy and paste', () => {
     expect(useStore.getState().selectedIds).toEqual(['new1', 'new2'])
   })
 })
+
+/* what each new frame was made from rides on its create, for the integrations that keep data
+   per frame (spec: integration packages, onFramesCopied); the server checks the claim */
+describe('where a new frame came from', () => {
+  it('names the copied frame on a paste and a duplicate', async () => {
+    clipboard.copyFrames([frame('a', 100, 100), frame('b', 300, 150)])
+    clipboard.pasteFrameCentered('c1')
+    await flush()
+    expect(api.createFrame.mock.calls.map(([, input]) => input)).toEqual([
+      expect.objectContaining({ copiedFrom: { frameId: 'a', reason: 'frame' } }),
+      expect.objectContaining({ copiedFrom: { frameId: 'b', reason: 'frame' } }),
+    ])
+
+    api.createFrame.mockClear()
+    clipboard.duplicateFrames([frame('a', 100, 100)])
+    await flush()
+    expect(api.createFrame.mock.calls[0]![1]).toMatchObject({ copiedFrom: { frameId: 'a', reason: 'frame' } })
+  })
+
+  it('names nothing for a clip written before frames carried their id', async () => {
+    const old = { name: 'old', html: '<p>old</p>', x: 0, y: 0, width: 10, height: 10 }
+    store.set('doop:frame-clipboard', JSON.stringify({ frames: [old] }))
+    clipboard.pasteFrameCentered('c1')
+    await flush()
+    expect(api.createFrame.mock.calls[0]![1]).not.toHaveProperty('copiedFrom')
+  })
+
+  it('names the frame a redo brings back, the one the undo before it deleted', async () => {
+    clipboard.copyFrames([frame('a', 100, 100)])
+    clipboard.pasteFrameCentered('c1')
+    await flush()
+    await history.undo()
+    await flush()
+    api.createFrame.mockClear()
+    await history.redo()
+    await flush()
+    expect(api.createFrame.mock.calls[0]![1]).toMatchObject({ copiedFrom: { frameId: 'new1', reason: 'restore' } })
+  })
+})

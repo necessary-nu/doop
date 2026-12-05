@@ -7,18 +7,36 @@ import {
   type LocalAgentResult,
 } from '../shared/localAgent.ts'
 
+import type { ToolAnnotations } from '@modelcontextprotocol/sdk/types.js'
+
+/** A tool as a harness lists it over MCP, which carries a title and annotations where a model API takes neither. */
+export type HarnessTool = Anthropic.Tool & { title?: string; annotations?: ToolAnnotations }
+
+/** A harness's tool as its MCP server lists it (server/localAgent.ts, server/geminiCloudMcp.ts). */
+export function listedTool({ name, title, description, input_schema, annotations }: HarnessTool) {
+  return {
+    name,
+    ...(title ? { title } : {}),
+    description,
+    inputSchema: input_schema,
+    ...(annotations ? { annotations } : {}),
+  }
+}
+
 export interface LocalHarnessRequest {
   canvasId: string
   prompt: string
   system: string
-  tools: Anthropic.Tool[]
+  tools: HarnessTool[]
   maxTurns: number
   /** Stops this canvas run without canceling other work for the account. */
   isCanceled?: () => boolean
   /** fires when the run's work is stopped, so the run ends now rather than
    *  on the next expiry sweep */
   signal?: AbortSignal
-  execute: (block: Anthropic.ToolUseBlockParam) => Promise<Anthropic.ToolResultBlockParam>
+  /** one tool call; `closing` fires when the relay closes the run, so a call that can stop (an integration's) does,
+   *  and the close, which waits for the call in flight, is not held up by one that never answers */
+  execute: (block: Anthropic.ToolUseBlockParam, closing?: AbortSignal) => Promise<Anthropic.ToolResultBlockParam>
 }
 
 interface Run {
@@ -29,6 +47,8 @@ interface Run {
   lastSeen: number
   startedAt: number
   closing: boolean
+  /** aborted as the run closes: what each tool call is handed */
+  stop: AbortController
   tail: Promise<unknown>
   resolve: (result: LocalAgentResult) => void
 }
@@ -97,6 +117,7 @@ export class LocalAgentRuns {
     { agent, model, effort }: LocalRunSpec,
     request: LocalHarnessRequest,
   ): Promise<LocalAgentResult> {
+    if (request.signal?.aborted) return Promise.resolve({ success: false, text: 'Task stopped.', fromDoop: true })
     const id = randomUUID()
     return new Promise((resolve) => {
       const run: Run = {
@@ -106,6 +127,7 @@ export class LocalAgentRuns {
         lastSeen: Date.now(),
         startedAt: Date.now(),
         closing: false,
+        stop: new AbortController(),
         tail: Promise.resolve(),
         job: {
           id,
@@ -142,6 +164,7 @@ export class LocalAgentRuns {
     token: string,
     name: string,
     input: Record<string, unknown>,
+    signal?: AbortSignal,
     canExecute?: () => Promise<boolean>,
   ) {
     const run = this.authorized(id, token)
@@ -149,7 +172,8 @@ export class LocalAgentRuns {
     const result = run.tail.then(async () => {
       if (run.closing || run.request.isCanceled?.() || (canExecute && !(await canExecute())))
         throw new Error('Run ended')
-      return run.request.execute({ type: 'tool_use', id: randomUUID(), name, input })
+      const closing = signal ? AbortSignal.any([run.stop.signal, signal]) : run.stop.signal
+      return run.request.execute({ type: 'tool_use', id: randomUUID(), name, input }, closing)
     })
     run.tail = result.catch(() => {})
     return result
@@ -165,6 +189,8 @@ export class LocalAgentRuns {
   private async close(run: Run, result: LocalAgentResult) {
     if (run.closing) return
     run.closing = true
+    /* a call in flight that can stop does, so the wait below ends; one of Doop's own still finishes its write */
+    run.stop.abort()
     await run.tail
     this.runs.delete(run.job.id)
     run.resolve(result)

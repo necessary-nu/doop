@@ -1,16 +1,18 @@
+import type { ElementCopyClaim, ElementCopyEntry } from '../../shared/frameCopy'
 import { stackOf, type StackWrite } from '../../shared/frameStack'
 import { applyPageChanges, canvasPages, samePages } from '../../shared/pages'
 import { pageBackground } from '../../shared/pageBackground'
 import type { ClientCanvas, CanvasGuide, CanvasPageInfo, Frame } from '../../shared/types'
 import { api } from './api'
 import { requestFrame, settleFrames } from './frameBridge'
-import { clearElementId, elementIdAt, elementName, setElementName } from './layers'
+import { clearElementId, elementIdAt, elementIdsIn, elementName, setElementName } from './layers'
 import { elementIdSelector } from '../../shared/elementId'
 import { useStore } from './store'
 import { frameHtmlReady } from './pages'
 import { loadFramePages } from './ws'
 import { savedByOthersSince } from './theirSaves'
 import { posthog } from './posthog'
+import { t } from './i18n'
 
 /** Local undo/redo for this client's own frame edits. Undo re-issues the
  *  inverse through the normal API, so every collaborator sees it live —
@@ -23,6 +25,13 @@ type Snapshot = Pick<
   Frame,
   'canvasId' | 'pageId' | 'name' | 'html' | 'x' | 'y' | 'width' | 'height' | 'hidden' | 'locked' | 'z' | 'rotation'
 >
+
+type MovedElementRef = {
+  fromFrameId: string
+  toFrameId: string
+  fromElementId: string
+  toElementId: string
+}
 
 type Entry =
   | {
@@ -62,21 +71,65 @@ type Entry =
      a failed request can never remove the only copy of a drawing. */
   /* `guarded`: undo and redo refuse once a frame they would overwrite or
      delete was saved by someone else since this history last wrote it */
-  | { type: 'transfer'; canvasId: string; entries: Entry[]; guarded?: boolean }
+  | { type: 'transfer'; canvasId: string; entries: Entry[]; guarded?: boolean; moves?: MovedElementRef[] }
   /* one multi-frame action (a group move, a group delete): undone and
      redone as a unit. An `ordered` group's members depend on each other (a
      page and the frames on it), so they run one after another: forward on
      redo, backwards on undo. */
   | { type: 'group'; entries: Entry[]; ordered?: boolean }
+  /* a write to an integration package's own data, which the package puts back itself; `at`:
+     when it was recorded or last extended (`IntegrationEdit.coalesce`) */
+  | { type: 'integration'; canvasId: string; edit: IntegrationEdit; at: number }
+
+/** A frame's id as it is now. Undoing a frame's deletion brings the frame back under a new id, so
+ *  a step recorded before names the old one: undo and redo are handed this to find the frame by
+ *  the id the step knew it by (an id nothing renamed answers itself). */
+export type CurrentFrameId = (frameId: string) => string
+
+/** A change an integration package made to its own data (a layer linked to a ticket, a page
+ *  switched to another language), as a step of the canvas's undo history. */
+export interface IntegrationEdit {
+  /** what the change did, in the language in use ("Link to ENG-42"): named when its undo or redo fails */
+  label?: string
+  /** put the package's data back as it was before the change; awaited, so the next step waits for
+   *  it. A frame the change was about is found by `current(frameId)`: it may have come back under a
+   *  new id since */
+  undo(current: CurrentFrameId): void | Promise<unknown>
+  /** make the change again, finding its frames by `current` as `undo` does */
+  redo(current: CurrentFrameId): void | Promise<unknown>
+  /** Makes a run of changes one step, as the editor makes one of a typing run: a change recorded
+   *  with the same `integration` (the package's id) and `key` (the package's name for what is
+   *  changing, a text being typed) as the step before extends that step instead of making one,
+   *  when it comes within the editor's typing window of that step's last change (1.5 s) and
+   *  nothing else was recorded, undone or redone since. The step then undoes with its first
+   *  change's `undo`, back to before the run, redoes with this change's `redo`, on to the last
+   *  state, and is named by this change's `label` when it has one. */
+  coalesce?: { integration: string; key: string }
+}
 
 const MAX = 100
 /* consecutive edits to the same fields land as one entry within this window
    (the Inspector autosaves every 700ms while typing) */
 const COALESCE_MS = 1500
+/* bound a package's undo/redo promise so a hung package never bricks history */
+const INTEGRATION_HISTORY_MS = 10_000
 
 let undoStack: Entry[] = []
 let redoStack: Entry[] = []
-let busy = false
+/* the history epoch currently settling or stepping, and the epoch actively applying a popped step */
+let busyEpoch: number | null = null
+let steppingEpoch: number | null = null
+/* how many integration steps' undo or redo are running per history epoch: a package change begun
+   meanwhile in that epoch is that step's own (its undo writing through the package's usual path),
+   and no step of its own */
+const applyingIntegration = new Map<number, number>()
+/* package changes that landed while a step was being undone or redone, filed once it is done */
+let filedAfterStep: (() => void)[] = []
+/* the frames this history brought back under a new id (undoing their deletion), old id to new */
+const renamedFrames = new Map<string, string>()
+/* the integration step a package's next change of the same run may extend: the newest step,
+   until anything else is recorded, undone or redone */
+let extendable: Extract<Entry, { type: 'integration' }> | null = null
 /* saves still in flight from a drag: undo/redo wait for them so the inverse
    write never lands before (and gets overwritten by) the original */
 let inflight: Promise<unknown> = Promise.resolve()
@@ -96,10 +149,23 @@ export function historyEpoch() {
 export function clearHistory() {
   undoStack = []
   redoStack = []
+  busyEpoch = null
+  steppingEpoch = null
+  extendable = null
+  filedAfterStep = []
+  renamedFrames.clear()
   epoch++
 }
 
+/* the id a frame has now, following each time this history brought it back under a new one */
+function currentFrameId(frameId: string): string {
+  let id = frameId
+  for (let hops = 0; renamedFrames.has(id) && hops <= renamedFrames.size; hops++) id = renamedFrames.get(id)!
+  return id
+}
+
 function push(entry: Entry) {
+  extendable = null
   undoStack.push(entry)
   if (undoStack.length > MAX) undoStack.shift()
   redoStack = []
@@ -363,6 +429,52 @@ export function recordPageBackground(canvasId: string, pageId: string, before: s
   push({ type: 'page-background', canvasId, pageId, before, after })
 }
 
+/** Files a package's change once it has landed: as one step of the history it began in, or as
+ *  part of the step before when it continues that step's run (`IntegrationEdit.coalesce`). */
+export type RecordIntegrationEdit = (edit: IntegrationEdit) => void
+
+/** Begin a change a package makes to its own data on the open canvas: call it before the write,
+ *  and the function it answers once the write has landed. The step goes into the history of the
+ *  canvas open now, never another's: should the person have left the canvas, or opened it afresh,
+ *  before the write landed, nothing is filed. Nor is anything with no canvas open, or for a change
+ *  begun while one of the history's steps is undone or redone (that step's own undo or redo,
+ *  writing through the package's usual path). One that lands while a step is undone or redone is
+ *  filed once that step is done. A step whose undo or redo fails is dropped, and the person told. */
+export function beginIntegrationEdit(): RecordIntegrationEdit {
+  const canvasId = useStore.getState().canvas?.id
+  const began = epoch
+  if (!canvasId || (applyingIntegration.get(began) ?? 0) > 0) return () => {}
+  const file = (edit: IntegrationEdit) => {
+    if (epoch === began && useStore.getState().canvas?.id === canvasId) fileIntegration(canvasId, edit)
+  }
+  return (edit) => {
+    if (steppingEpoch === began) filedAfterStep.push(() => file(edit))
+    else file(edit)
+  }
+}
+
+function fileIntegration(canvasId: string, edit: IntegrationEdit) {
+  const now = Date.now()
+  const run = edit.coalesce
+  const top = extendable
+  if (
+    run &&
+    top &&
+    top === undoStack[undoStack.length - 1] &&
+    top.canvasId === canvasId &&
+    top.edit.coalesce?.integration === run.integration &&
+    top.edit.coalesce.key === run.key &&
+    now - top.at < COALESCE_MS
+  ) {
+    top.edit = { ...edit, label: edit.label ?? top.edit.label, undo: top.edit.undo }
+    top.at = now
+    return
+  }
+  const entry = { type: 'integration' as const, canvasId, edit, at: now }
+  push(entry)
+  if (run) extendable = entry
+}
+
 export type HistoryEntry = Entry
 
 export function recordCreate(frame: Frame): HistoryEntry {
@@ -384,7 +496,10 @@ export function dropEntry(entry: HistoryEntry) {
  *  was saved rather than writing the pre-move source over it. The entry
  *  keeps its place among the edits around it. */
 export function keepTransferDestination(entry: HistoryEntry) {
-  if (entry.type === 'transfer') entry.entries = entry.entries.slice(0, -1)
+  if (entry.type === 'transfer') {
+    entry.entries = entry.entries.slice(0, -1)
+    delete entry.moves
+  }
 }
 
 /* one side of a transfer: the frame's new html, its creation, or — after
@@ -404,11 +519,17 @@ export function recordDrawingTransfer(
    *  the destination): undone after the destination goes, redone before
    *  it comes back */
   stack?: { before: StackWrite[]; after: StackWrite[] },
+  moves?: readonly MovedElementRef[],
 ): HistoryEntry {
   const canvasId = source.before.canvasId
   const entries: Entry[] = [movedEntry(destination.before, destination.after), movedEntry(source.before, source.after)]
   if (stack?.after.length) entries.unshift({ type: 'stack', canvasId, before: stack.before, after: stack.after })
-  const entry: Entry = { type: 'transfer', canvasId, entries }
+  const entry: Entry = {
+    type: 'transfer',
+    canvasId,
+    entries,
+    ...(moves?.length ? { moves: moves.map((m) => ({ ...m })) } : {}),
+  }
   push(entry)
   return entry
 }
@@ -420,6 +541,7 @@ export function recordDrawingTransfer(
 export function recordLayersTransfer(
   destination: { before: Frame; after: Frame },
   sources: { before: Frame; after: Frame | null }[],
+  moves?: readonly MovedElementRef[],
 ): HistoryEntry {
   const entry: Entry = {
     type: 'transfer',
@@ -428,6 +550,7 @@ export function recordLayersTransfer(
       movedEntry(destination.before, destination.after),
       ...sources.map((source) => movedEntry(source.before, source.after)),
     ],
+    ...(moves?.length ? { moves: moves.map((m) => ({ ...m })) } : {}),
   }
   push(entry)
   return entry
@@ -441,6 +564,7 @@ export function dropTransferSource(entry: HistoryEntry, frameId: string) {
   entry.entries = entry.entries.filter(
     (e, i) => i === 0 || !((e.type === 'update' || e.type === 'delete') && e.frameId === frameId),
   )
+  if (entry.moves) entry.moves = entry.moves.filter((m) => m.fromFrameId !== frameId)
 }
 
 /** A canvas shape's shell rewritten in place (shapes grouped into it, or
@@ -453,6 +577,7 @@ export function recordShellRewrite(
   host: { before: Frame; after: Frame },
   created: Frame[],
   removed: Frame[],
+  moves?: readonly MovedElementRef[],
 ): HistoryEntry {
   const pick = (f: Frame): Patch => ({
     html: f.html,
@@ -473,6 +598,7 @@ export function recordShellRewrite(
       ...(update ? [update] : []),
       ...removed.map((f): Entry => ({ type: 'delete', frameId: f.id, snapshot: snapshot(f) })),
     ],
+    ...(moves?.length ? { moves: moves.map((m) => ({ ...m })) } : {}),
   }
   push(entry)
   return entry
@@ -489,7 +615,7 @@ export function noteSaved(entry: HistoryEntry, frame: Frame) {
 /** A frame dragged around canvas shapes: it was created with them already
  *  inside, and their shells went — one guarded step, like a shell rewrite
  *  but with nothing rewritten (the frame is new). */
-export function recordFrameAround(frame: Frame, removed: Frame[]): HistoryEntry {
+export function recordFrameAround(frame: Frame, removed: Frame[], moves?: readonly MovedElementRef[]): HistoryEntry {
   const entry: Entry = {
     type: 'transfer',
     canvasId: frame.canvasId,
@@ -498,6 +624,7 @@ export function recordFrameAround(frame: Frame, removed: Frame[]): HistoryEntry 
       { type: 'create', frameId: frame.id, snapshot: snapshot(frame), version: frame.updatedAt },
       ...removed.map((f): Entry => ({ type: 'delete', frameId: f.id, snapshot: snapshot(f) })),
     ],
+    ...(moves?.length ? { moves: moves.map((m) => ({ ...m })) } : {}),
   }
   push(entry)
   return entry
@@ -510,6 +637,7 @@ export function recordFrameAround(frame: Frame, removed: Frame[]): HistoryEntry 
 export function keepShell(entry: HistoryEntry, frameId: string, hostAfter: Patch) {
   if (entry.type !== 'transfer') return
   entry.entries = entry.entries.filter((e) => e.type !== 'delete' || e.frameId !== frameId)
+  if (entry.moves) entry.moves = entry.moves.filter((m) => m.fromFrameId !== frameId)
   const update = entry.entries.find((e) => e.type === 'update')
   if (update?.type === 'update') update.after = { ...update.after, ...hostAfter }
   else {
@@ -612,27 +740,49 @@ export function deleteFramesTracked(frames: Frame[]) {
   for (const f of frames) api.deleteFrame(f.id).catch(console.error)
 }
 
+function remapMoves(moves: MovedElementRef[] | undefined, oldId: string, newId: string) {
+  if (!moves) return
+  for (const m of moves) {
+    if (m.fromFrameId === oldId) m.fromFrameId = newId
+    if (m.toFrameId === oldId) m.toFrameId = newId
+  }
+}
+
 /* undoing a delete recreates the frame under a fresh server id — every
    other entry that pointed at the old id must follow it */
 function remapId(oldId: string, newId: string) {
   const visit = (e: Entry) => {
-    if (e.type === 'group' || e.type === 'transfer') e.entries.forEach(visit)
+    if (e.type === 'transfer') {
+      e.entries.forEach(visit)
+      remapMoves(e.moves, oldId, newId)
+    } else if (e.type === 'group') e.entries.forEach(visit)
     else if (e.type === 'stack') {
       for (const w of [...e.before, ...e.after]) if (w.id === oldId) w.id = newId
-    } else if (e.type !== 'pages' && e.type !== 'guide' && e.type !== 'page-background' && e.frameId === oldId)
-      e.frameId = newId
+    } else if ('frameId' in e && e.frameId === oldId) e.frameId = newId
   }
   for (const e of [...undoStack, ...redoStack]) visit(e)
+  /* a package's step names its frames inside its own functions: they find them through this */
+  renamedFrames.set(oldId, newId)
 }
 
-async function recreate(e: { frameId: string; snapshot: Snapshot; version?: number }) {
+async function recreate(
+  e: { frameId: string; snapshot: Snapshot; version?: number },
+  copiedElements?: ElementCopyClaim,
+) {
+  const started = epoch
   const { canvasId, ...rest } = e.snapshot
   const canvas = useStore.getState().canvas
   if (!canvas || canvas.id !== canvasId) throw new Error('ClientCanvas changed')
   const pages = canvasPages(canvas)
   if (!rest.pageId || !pages.some((p) => p.id === rest.pageId)) rest.pageId = pages[0]!.id
-  const f = await api.createFrame(canvasId, rest)
-  useStore.getState().upsertFrame(f)
+  /* the frame the step before deleted, so what integrations keep for it follows it to its new id */
+  const f = await api.createFrame(canvasId, {
+    ...rest,
+    copiedFrom: { frameId: e.frameId, reason: 'restore' },
+    ...(copiedElements ? { copiedElements } : {}),
+  })
+  if (epoch !== started) return
+  if (useStore.getState().canvas?.id === canvasId) useStore.getState().upsertFrame(f)
   remapId(e.frameId, f.id)
   e.frameId = f.id
   e.version = f.updatedAt
@@ -672,7 +822,7 @@ const changedNotice = (direction: 'undo' | 'redo') =>
    so undo/redo displays the page where the affected designs now live. */
 function selectionIds(e: Entry, direction: 'undo' | 'redo'): string[] {
   if (e.type === 'group' || e.type === 'transfer') return e.entries.flatMap((child) => selectionIds(child, direction))
-  if (e.type === 'pages' || e.type === 'guide' || e.type === 'page-background' || e.type === 'stack') return []
+  if (!('frameId' in e)) return []
   if (e.type === 'update' && 'pageId' in (direction === 'redo' ? e.after : e.before)) return [e.frameId]
   const recreated = e.type === (direction === 'redo' ? 'create' : 'delete')
   return recreated ? [e.frameId] : []
@@ -745,12 +895,108 @@ async function applyOrdered(entries: Entry[], direction: 'undo' | 'redo'): Promi
   }
 }
 
+/* Elements moving into `child`'s frame during undo or redo of a cross-frame transfer,
+   when the other frame is live and still carries the moved ids. */
+function transferMoveClaim(
+  e: Extract<Entry, { type: 'transfer' }>,
+  child: Entry,
+  direction: 'undo' | 'redo',
+): ElementCopyClaim | undefined {
+  if (!e.moves?.length || !('frameId' in child)) return undefined
+  const forward = direction === 'redo'
+  const writing =
+    (child.type === 'update' && typeof (forward ? child.after.html : child.before.html) === 'string') ||
+    ((child.type === 'create' || child.type === 'delete') && (child.type === 'create') === forward)
+  if (!writing) return undefined
+  const targetHtml = child.type === 'update' ? (forward ? child.after.html : child.before.html) : child.snapshot.html
+  if (typeof targetHtml !== 'string') return undefined
+  const targetIds = new Set(elementIdsIn(targetHtml))
+  if (!targetIds.size) return undefined
+  const state = useStore.getState()
+  const frames = state.canvas?.frames ?? []
+  const sourceIdsCache = new Map<string, Set<string> | null>()
+  const elements: ElementCopyEntry[] = []
+  for (const m of e.moves) {
+    if (forward ? m.toFrameId !== child.frameId : m.fromFrameId !== child.frameId) continue
+    const fromFrameId = forward ? m.fromFrameId : m.toFrameId
+    const fromElementId = forward ? m.fromElementId : m.toElementId
+    const toElementId = forward ? m.toElementId : m.fromElementId
+    if (!targetIds.has(toElementId)) continue
+    let sourceIds = sourceIdsCache.get(fromFrameId)
+    if (sourceIds === undefined) {
+      const fromFrame = frames.find((f) => f.id === fromFrameId)
+      sourceIds = !fromFrame ? null : frameHtmlReady(state, fromFrame.id) ? new Set(elementIdsIn(fromFrame.html)) : null
+      if (!fromFrame) sourceIdsCache.set(fromFrameId, null)
+      else sourceIdsCache.set(fromFrameId, sourceIds)
+    }
+    const fromFrame = frames.find((f) => f.id === fromFrameId)
+    if (!fromFrame) continue
+    if (sourceIds && !sourceIds.has(fromElementId)) continue
+    elements.push({ fromFrameId, fromElementId, toElementId })
+  }
+  if (!elements.length) return undefined
+  return { reason: 'move', elements }
+}
+
+/* When reversing a partially applied transfer (left on the opposite stack after a prior
+   PrerequisiteFailed), a child that removes or reverts moved elements without its counterpart
+   frame being written in this step returns any moved package links to that counterpart first. */
+async function restorePartialTransferMoves(
+  e: Extract<Entry, { type: 'transfer' }>,
+  child: Entry,
+  direction: 'undo' | 'redo',
+): Promise<void> {
+  if (!e.moves?.length || !('frameId' in child)) return
+  const forward = direction === 'redo'
+  const removing =
+    (child.type === 'update' && typeof (forward ? child.after.html : child.before.html) === 'string') ||
+    ((child.type === 'create' || child.type === 'delete') && (child.type === 'create') !== forward)
+  if (!removing) return
+  const writtenIds = new Set(
+    e.entries
+      .filter((entry): entry is Extract<Entry, { frameId: string }> => 'frameId' in entry && entry !== child)
+      .map((entry) => entry.frameId),
+  )
+  const state = useStore.getState()
+  const frames = state.canvas?.frames ?? []
+  const targetIdsCache = new Map<string, Set<string> | null>()
+  const byTarget = new Map<string, ElementCopyEntry[]>()
+  for (const m of e.moves) {
+    const leavingFrameId = forward ? m.fromFrameId : m.toFrameId
+    if (leavingFrameId !== child.frameId) continue
+    const targetFrameId = forward ? m.toFrameId : m.fromFrameId
+    if (writtenIds.has(targetFrameId)) continue
+    const targetFrame = frames.find((f) => f.id === targetFrameId)
+    if (!targetFrame) continue
+    const fromElementId = forward ? m.fromElementId : m.toElementId
+    const toElementId = forward ? m.toElementId : m.fromElementId
+    let targetIds = targetIdsCache.get(targetFrameId)
+    if (targetIds === undefined) {
+      targetIds = frameHtmlReady(state, targetFrame.id) ? new Set(elementIdsIn(targetFrame.html)) : null
+      targetIdsCache.set(targetFrameId, targetIds)
+    }
+    if (targetIds && !targetIds.has(toElementId)) continue
+    const list = byTarget.get(targetFrameId) ?? []
+    list.push({ fromFrameId: leavingFrameId, fromElementId, toElementId })
+    byTarget.set(targetFrameId, list)
+  }
+  for (const [targetFrameId, entries] of byTarget) {
+    const copiedElements: ElementCopyClaim = { reason: 'move', elements: entries }
+    await api.updateFrame(targetFrameId, { copiedElements }).catch(() => undefined)
+  }
+}
+
 /* Apply an entry and report which of its members took effect. A group's
    frames are independent, so every member is attempted even if one fails;
    the survivors are what the opposite stack gets, so a partially failed
    group can still be reversed. Failed members are dropped, exactly as a
    failed single entry is: the frame is gone or the canvas moved on. */
-async function apply(e: Entry, direction: 'undo' | 'redo', guarded = false): Promise<Entry | null> {
+async function apply(
+  e: Entry,
+  direction: 'undo' | 'redo',
+  guarded = false,
+  copiedElements?: ElementCopyClaim,
+): Promise<Entry | null> {
   if (e.type === 'transfer') {
     if (e.guarded && changedSince(e, direction)) {
       changedNotice(direction)
@@ -762,15 +1008,41 @@ async function apply(e: Entry, direction: 'undo' | 'redo', guarded = false): Pro
       try {
         /* checked again before each write: a save can land between them */
         if (e.guarded && childChanged(child, direction)) throw new Error('Changed since')
-        await apply(child, direction, e.guarded)
+        await restorePartialTransferMoves(e, child, direction)
+        const beforeId = 'frameId' in child ? child.frameId : null
+        const claim = transferMoveClaim(e, child, direction)
+        await apply(child, direction, e.guarded, claim)
+        if (beforeId && 'frameId' in child && child.frameId !== beforeId) remapMoves(e.moves, beforeId, child.frameId)
         applied.push(child)
       } catch (err) {
         if (e.guarded && (isConflict(err) || (err instanceof Error && err.message === 'Changed since')))
           changedNotice(direction)
         // Leave a partially applied transfer reversible and retryable. Never
         // remove the source when saving/recreating its destination failed.
-        const remaining = { ...e, entries: e.entries.filter((entry) => !applied.includes(entry)) }
-        throw new PrerequisiteFailed(remaining, groupOf(applied, false), err, e.canvasId)
+        const appliedIds = new Set(
+          applied
+            .filter((entry): entry is Extract<Entry, { frameId: string }> => 'frameId' in entry)
+            .map((entry) => entry.frameId),
+        )
+        const moveTarget = (m: MovedElementRef) => (direction === 'redo' ? m.toFrameId : m.fromFrameId)
+        const appliedMoves = e.moves?.filter((m) => appliedIds.has(moveTarget(m)))
+        const remainingMoves = e.moves?.filter((m) => !appliedIds.has(moveTarget(m)))
+        const remaining: Entry = {
+          ...e,
+          entries: e.entries.filter((entry) => !applied.includes(entry)),
+          ...(remainingMoves?.length ? { moves: remainingMoves } : { moves: undefined }),
+        }
+        const partialApplied: Entry | null =
+          applied.length && appliedMoves?.length
+            ? {
+                type: 'transfer',
+                canvasId: e.canvasId,
+                ...(e.guarded ? { guarded: true } : {}),
+                entries: direction === 'redo' ? applied : [...applied].reverse(),
+                moves: appliedMoves,
+              }
+            : groupOf(applied, false)
+        throw new PrerequisiteFailed(remaining, partialApplied, err, e.canvasId)
       }
     }
     return e
@@ -804,6 +1076,20 @@ async function apply(e: Entry, direction: 'undo' | 'redo', guarded = false): Pro
     if (restored.length) {
       await restoreBackgrounds(canvas.id, forward ? e.after : e.before, restored)
       if (e.guides?.length) await restoreGuides(canvas.id, e.guides, restored)
+    }
+  } else if (e.type === 'integration') {
+    if (useStore.getState().canvas?.id !== e.canvasId) throw new Error('ClientCanvas changed')
+    const started = epoch
+    applyingIntegration.set(started, (applyingIntegration.get(started) ?? 0) + 1)
+    try {
+      await withTimeout(
+        () => (forward ? e.edit.redo(currentFrameId) : e.edit.undo(currentFrameId)),
+        INTEGRATION_HISTORY_MS,
+      )
+    } finally {
+      const left = (applyingIntegration.get(started) ?? 1) - 1
+      if (left > 0) applyingIntegration.set(started, left)
+      else applyingIntegration.delete(started)
     }
   } else if (e.type === 'guide') {
     await applyGuide(e, forward ? e.after : e.before)
@@ -843,9 +1129,10 @@ async function apply(e: Entry, direction: 'undo' | 'redo', guarded = false): Pro
     try {
       /* a save that answers with no frame leaves the step unguarded */
       const expected = expectedVersion(e, guarded)
+      const wirePatch = copiedElements ? { ...patch, copiedElements } : patch
       const saved: Frame | undefined = await (expected === undefined
-        ? api.updateFrame(e.frameId, patch)
-        : api.updateFrame(e.frameId, patch, expected))
+        ? api.updateFrame(e.frameId, wirePatch)
+        : api.updateFrame(e.frameId, wirePatch, expected))
       e.version = saved?.updatedAt
       // Remember the actual fallback so the opposite operation stays reversible.
       if (forward) e.after = patch
@@ -865,11 +1152,12 @@ async function apply(e: Entry, direction: 'undo' | 'redo', guarded = false): Pro
       throw err
     }
   } else if ((e.type === 'create') === forward) {
-    await recreate(e)
+    await recreate(e, copiedElements)
   } else {
+    const started = epoch
     const expected = expectedVersion(e, guarded)
     await (expected === undefined ? api.deleteFrame(e.frameId) : api.deleteFrame(e.frameId, expected))
-    useStore.getState().removeFrame(e.frameId)
+    if (epoch === started) useStore.getState().removeFrame(e.frameId)
   }
   return e
 }
@@ -916,17 +1204,44 @@ async function applyPageBackground(e: Extract<Entry, { type: 'page-background' }
   }
 }
 
+function withTimeout(work: () => void | Promise<unknown>, ms: number): Promise<unknown> {
+  let result: void | Promise<unknown>
+  try {
+    result = work()
+  } catch (err) {
+    return Promise.reject(err)
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined
+  return new Promise((resolve, reject) => {
+    timer = setTimeout(() => reject(new Error('Integration history step timed out')), ms)
+    Promise.resolve(result).then(resolve, reject)
+  }).finally(() => {
+    if (timer !== undefined) clearTimeout(timer)
+  })
+}
+
+function integrationFailed({ label }: IntegrationEdit, direction: 'undo' | 'redo'): string {
+  if (direction === 'undo') return label ? t('canvas.undoFailed', { label }) : t('canvas.undoFailedUnnamed')
+  return label ? t('canvas.redoFailed', { label }) : t('canvas.redoFailedUnnamed')
+}
+
 async function step(direction: 'undo' | 'redo') {
-  if (busy) return
-  busy = true
+  const started = epoch
+  if (busyEpoch === started) return
+  busyEpoch = started
   let entry: Entry | undefined
   try {
     await settleFrames()
+    if (epoch !== started) return
     await inflight
+    if (epoch !== started) return
+    steppingEpoch = started
     const from = direction === 'undo' ? undoStack : redoStack
     entry = from.pop()
     if (!entry) return
+    extendable = null
     const applied = await apply(entry, direction)
+    if (epoch !== started) return
     if (applied) {
       const to = direction === 'undo' ? redoStack : undoStack
       to.push(applied)
@@ -935,6 +1250,7 @@ async function step(direction: 'undo' | 'redo') {
       posthog.capture(direction === 'undo' ? 'canvas_undo' : 'canvas_redo')
     }
   } catch (err) {
+    if (epoch !== started) return
     /* a page change that did not land stays on its stack for another try */
     const retry =
       err instanceof PrerequisiteFailed
@@ -948,10 +1264,18 @@ async function step(direction: 'undo' | 'redo') {
       if (retry.applied) (direction === 'undo' ? redoStack : undoStack).push(retry.applied)
       useStore.getState().pushNotice(retry.message)
     }
+    if (entry?.type === 'integration' && entry.canvasId === useStore.getState().canvas?.id)
+      useStore.getState().pushNotice(integrationFailed(entry.edit, direction))
     /* the frame is gone or the canvas moved on — drop the entry */
     console.error(`${direction} failed`, err)
   } finally {
-    busy = false
+    if (steppingEpoch === started) steppingEpoch = null
+    if (busyEpoch === started) busyEpoch = null
+    if (epoch === started) {
+      const landed = filedAfterStep
+      filedAfterStep = []
+      for (const file of landed) file()
+    }
   }
 }
 

@@ -1,8 +1,8 @@
 import path from 'node:path'
 import { PGlite } from '@electric-sql/pglite'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { Client, startServer, type Server } from './harness.ts'
 import journal from '../server/db/migrations/meta/_journal.json' with { type: 'json' }
+import { Client, startServer, type Server } from './harness.ts'
 
 /* Migration 0067 carries what better-auth 1.6's MCP plugin stored over to the tables of
    @better-auth/oauth-provider. An agent connected before the upgrade holds an access token, a
@@ -10,10 +10,16 @@ import journal from '../server/db/migrations/meta/_journal.json' with { type: 'j
    should be asked to approve again a client they already approved.
 
    The database here is one a 1.6 server left: the new tables and the migration's journal row
-   are taken away again, the old tables filled, and the server booted on it, so the migration
-   runs the way it will on an instance that upgrades. */
+   are taken away again, with those of every migration after it, the old tables filled, and the
+   server booted on it, so the migration runs the way it will on an instance that upgrades. */
 
+/* when 0067 was made: drizzle runs every migration made after the newest one the database ran */
 const OAUTH_PROVIDER_MIGRATION = journal.entries.find((entry) => entry.tag === '0067_oauth_provider')!
+
+/* What the migrations after 0067 made. Taking 0067 back takes them back too (the server
+   applies every migration newer than the journal's last row), so each must be undone here:
+   a migration added after 0067 that creates a table lists it. */
+const LATER_TABLES = ['cli_agent_preferences', 'integration_missed_deletions', 'integration_packages']
 
 const NEW_TABLES = [
   'oauth_opaque_access_token',
@@ -25,11 +31,6 @@ const NEW_TABLES = [
   'oauth_client',
   'jwks',
 ]
-
-/* What the migrations after 0067 made. Taking 0067 back takes them back too (the server
-   applies every migration newer than the journal's last row), so each must be undone here:
-   a migration added after 0067 that creates a table lists it. */
-const LATER_TABLES = ['cli_agent_preferences']
 
 const HOUR = 60 * 60 * 1000
 const DAY = 24 * HOUR

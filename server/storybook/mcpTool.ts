@@ -1,6 +1,5 @@
 import { z } from 'zod'
-import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
-import type { McpToolHelpers } from '../extensions.ts'
+import type { IntegrationToolRegistry, McpToolHelpers } from '../extensions.ts'
 import { MAX_STORYBOOK_COMPONENTS } from '../../shared/storybookSource.ts'
 import { storybookBase } from '../../shared/storybookIndex.ts'
 import type { ComponentCapture } from '../../shared/storybookAcquire.ts'
@@ -95,9 +94,9 @@ function asCaptures(raw: unknown): ComponentCapture[] | string {
 }
 
 const NEXT_STEPS =
-  'Each component is on the canvas’s Components page with its variants as enum props, its code path in `code`, and the theme as tokens. Check a few with get_component_preview beside the story; a note under a component says what did not come across. Use them in frames as <doop-use component="…">.'
+  'Each component is on the canvas’s Components page with its variants as enum props, its code path in `code`, and the theme as tokens. Preview a few beside their story to check fidelity; a note under a component says what did not come across. Use them in frames as <doop-use component="…">.'
 
-export function registerStorybookMcpTools(server: McpServer, helpers: McpToolHelpers): void {
+export function registerStorybookMcpTools(server: IntegrationToolRegistry, helpers: McpToolHelpers): void {
   const { ownerId, actorFrom, canvasFor, noCanvas, err, text, textWithNudge, withFeedback } = helpers
 
   /** Wait for the job a while, then say where it stands. */

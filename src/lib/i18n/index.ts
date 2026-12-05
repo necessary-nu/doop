@@ -67,8 +67,12 @@ type Vars = Record<string, string | number>
 
 function lookup(catalog: Catalog, key: string): Message | undefined {
   const dot = key.indexOf('.')
-  const namespace: Record<string, Message> | undefined = catalog[key.slice(0, dot) as Namespace]
-  return namespace?.[key.slice(dot + 1)]
+  if (dot === -1) return undefined
+  const ns = key.slice(0, dot)
+  if (!Object.hasOwn(catalog, ns)) return undefined
+  const namespace: Record<string, Message> = catalog[ns as Namespace]
+  const rest = key.slice(dot + 1)
+  return Object.hasOwn(namespace, rest) ? namespace[rest] : undefined
 }
 
 function pick(message: Message, locale: Locale, vars: Vars | undefined): string {

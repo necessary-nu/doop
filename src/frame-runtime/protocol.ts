@@ -18,6 +18,7 @@ import type { Interaction, SideButtonStep } from '../../shared/prototype'
 import type {
   ElementInfo,
   ElementMeasure,
+  ElementOverflow,
   FrameFill,
   GeometryEdit,
   InspectedLayer,
@@ -127,6 +128,8 @@ export interface FrameRequests {
   }
   /** the element behind a selector, as a click on it would pick it */
   'doop:select': { send: { selector: string }; reply: { hit: HitInfo | null } }
+  /** whether each element id's content fits its box (frameBridge's ElementOverflow); null for an id no element carries */
+  'doop:overflow': { send: { ids: string[] }; reply: { overflow: Record<string, ElementOverflow | null> } }
   /** where a selector's element is now: comment pins, outlines of a pick */
   'doop:locate': {
     send: { selector: string }

@@ -14,7 +14,7 @@ import * as demo from './demo.ts'
 import { mailerConfigured, sendMail } from './mailer.ts'
 import { acceptInvites, joinDefaultWorkspace } from './workspaces.ts'
 import { getInstanceSettings } from './instanceSettings.ts'
-import { purgeUserData } from './accountDeletion.ts'
+import { AccountDeletionRefused, purgeUserData } from './accountDeletion.ts'
 import { revokeAllAgentKeys } from './agentKeys.ts'
 import { mcpOAuthPlugins, ssoRedirectUri } from './mcpOAuth.ts'
 import { createHash } from 'node:crypto'
@@ -640,7 +640,14 @@ function buildAuth() {
       deleteUser: {
         enabled: true,
         beforeDelete: async (user) => {
-          await purgeUserData(user.id)
+          try {
+            await purgeUserData(user.id)
+          } catch (error) {
+            /* an integration that could not let go of the account: said, and the account stays */
+            if (error instanceof AccountDeletionRefused)
+              throw new APIError('SERVICE_UNAVAILABLE', { code: 'INTEGRATION_DELETION_FAILED', message: error.message })
+            throw error
+          }
           banStates.delete(user.id)
           for (const listener of userBanListeners) listener(user.id)
         },

@@ -5,7 +5,7 @@ import { and, desc, eq, inArray, sql } from 'drizzle-orm'
 import { db } from './db/index.ts'
 import { syncEdges, syncKeys, syncLinks } from './db/schema.ts'
 import { store } from './store.ts'
-import { sourceHtml } from './frameCompose.ts'
+import { canvasSourceHtml, sourceHtml } from './frameCompose.ts'
 import * as actions from './actions.ts'
 import { runImportWrite } from './canvasWrites.ts'
 import type { Frame } from '../shared/types.ts'
@@ -343,7 +343,7 @@ export async function handleIngest(req: express.Request, res: express.Response) 
     }
     /* by source: what the canvas supplies to the frame (token values, under the older
        storage form) is not the app's content */
-    if (sourceHtml(canvas.id, existing.html) === sourceHtml(canvas.id, wrapped)) {
+    if (canvasSourceHtml(existing, existing.html) === sourceHtml(existing, wrapped)) {
       /* content matches, but this capture may still carry fresher hotspots —
          e.g. the first upload from a snippet version that reports links */
       await saveLinks(key.id, page, links)

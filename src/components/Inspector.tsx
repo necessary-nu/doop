@@ -40,6 +40,7 @@ import {
 } from '../lib/frameBridge'
 import { isCanvasElement } from '../lib/drawing'
 import { FillSection } from './ElementPanel'
+import { IntegrationSections } from './IntegrationSlots'
 
 /* the rail's filled buttons: a grey well, 28px, tall enough to hit on a phone */
 const fillBtn = 'h-7 rounded-row bg-sub px-2 text-label font-normal text-ink hover:bg-paper-deep max-md:min-h-10'
@@ -342,6 +343,7 @@ export function Inspector({
           </InspectorGroup>
         </PropertyScrubContext.Provider>
         {!frame.locked && !isCanvasElement(frame.html) && <FrameFillSection frame={frame} />}
+        <IntegrationSections slot="frameSection" props={{ frame }} />
         <InspectorGroup title={t('inspector.groupExport')}>
           <div className="grid grid-cols-2 gap-1.5">
             <div className="col-span-2">

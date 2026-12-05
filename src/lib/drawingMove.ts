@@ -5,7 +5,8 @@ import { drawingDocument, isCanvasElement, queueDrawingSave, type Point } from '
 import { recordCreate, recordDrawingTransfer, recordUpdates } from './history'
 import { currentPageCanvas } from './pages'
 import { useStore } from './store'
-import { elementPath, uniqueIdsIn } from './layers'
+import { elementPath, uniqueIdsWithCopies } from './layers'
+import { elementCopyClaimOf, restoreMovedElements } from './layerEdits'
 import { bodyPlacementOrigin } from './frameBridge'
 import { carriedCss, newScope, renameInCss, withCarriedCss } from './styleCarry'
 import { DOOP_ATTR } from '../../shared/doopAttrs'
@@ -246,16 +247,25 @@ export function moveDrawing(
        unless the destination already uses it; then it, and any descendant
        id the destination uses, take a fresh name, references included */
     if (!el.id) el.id = `doop-drawing-${crypto.randomUUID()}`
-    css = renameInCss(css, uniqueIdsIn(destinationDoc, el))
+    const { renamed, copiedIds } = uniqueIdsWithCopies(destinationDoc, el)
+    css = renameInCss(css, renamed)
     destinationDoc.body.append(el)
     const html = withCarriedCss(serialize(destinationDoc), css, scope)
+    const copiedElements = elementCopyClaimOf(
+      'move',
+      copiedIds.map((c) => ({ fromFrameId: source.id, ...c })),
+    )
     const destination = target
-      ? await conditional(target, api.updateFrame(target.id, { html }, target.updatedAt))
+      ? await conditional(
+          target,
+          api.updateFrame(target.id, { html, ...(copiedElements ? { copiedElements } : {}) }, target.updatedAt),
+        )
       : await api.createFrame(source.canvasId, {
           name: el.getAttribute('data-name') ?? 'Drawing',
           pageId,
           ...rect,
           html,
+          ...(copiedElements ? { copiedElements } : {}),
         })
     updateLocal(destination)
     let remaining: Frame | null = null
@@ -285,6 +295,17 @@ export function moveDrawing(
         })
       }
       try {
+        if (latest) {
+          /* return any moved package links to the source while the destination still holds the copy */
+          await restoreMovedElements(
+            source.id,
+            copiedIds.map((c) => ({
+              fromFrameId: destination.id,
+              fromElementId: c.toElementId,
+              toElementId: c.fromElementId,
+            })),
+          )
+        }
         if (target) {
           if (latest) {
             let rollback = target.html
@@ -319,8 +340,19 @@ export function moveDrawing(
       }
       throw err
     }
+    const moves = copiedIds.map((c) => ({
+      fromFrameId: source.id,
+      toFrameId: destination.id,
+      fromElementId: c.fromElementId,
+      toElementId: c.toElementId,
+    }))
     if (active())
-      recordDrawingTransfer({ before: target ?? null, after: destination }, { before: source, after: remaining })
+      recordDrawingTransfer(
+        { before: target ?? null, after: destination },
+        { before: source, after: remaining },
+        undefined,
+        moves,
+      )
     select(destination, target ? el.id : undefined)
     landed = destination.id
   }

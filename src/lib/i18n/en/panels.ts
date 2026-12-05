@@ -323,6 +323,7 @@ export const panels = {
   importLiveAppBlurb: 'Behind a login, a VPN or localhost.',
   importGithub: 'GitHub repo',
   importGithubBlurb: 'Screens read from the repo’s routes.',
+  importStorybookBlurb: 'Your real components, kept in sync.',
 
   protoScreenGone: 'That screen is no longer on the canvas',
   protoOverlayGone: 'That overlay is no longer on the canvas',

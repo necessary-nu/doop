@@ -1,21 +1,25 @@
 // @vitest-environment happy-dom
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import type { ElementCopyClaim } from '../shared/frameCopy'
 import type { Canvas, ElementComment, Frame } from '../shared/types'
+import { isElementId } from '../shared/elementId'
 
 let nextId = 0
 let version = 100
-const updateFrame = vi.fn((id: string, patch: Partial<Frame>, _expected?: number) =>
+type UpdatePatch = Partial<Frame> & { copiedElements?: ElementCopyClaim }
+type CreateInput = Partial<Frame> & { name: string; copiedElements?: ElementCopyClaim }
+const updateFrame = vi.fn((id: string, patch: UpdatePatch, _expected?: number) =>
   Promise.resolve({ ...frameWith(id, ''), ...patch, updatedAt: ++version } as Frame),
 )
 const deleteFrame = vi.fn((_id: string, _expected?: number) => Promise.resolve())
-const createFrame = vi.fn((canvasId: string, input: Partial<Frame> & { name: string }) =>
+const createFrame = vi.fn((canvasId: string, input: CreateInput) =>
   Promise.resolve({ ...frameWith(`new${++nextId}`, ''), canvasId, ...input, updatedAt: ++version } as Frame),
 )
 vi.mock('../src/lib/api', () => ({
   api: {
-    updateFrame: (id: string, patch: Partial<Frame>, expected?: number) => updateFrame(id, patch, expected),
+    updateFrame: (id: string, patch: UpdatePatch, expected?: number) => updateFrame(id, patch, expected),
     deleteFrame: (id: string, expected?: number) => deleteFrame(id, expected),
-    createFrame: (canvasId: string, input: Partial<Frame> & { name: string }) => createFrame(canvasId, input),
+    createFrame: (canvasId: string, input: CreateInput) => createFrame(canvasId, input),
     getCanvas: () => new Promise(() => {}),
   },
   errorMessage: (_err: unknown, fallback: string) => fallback,
@@ -39,7 +43,7 @@ vi.mock('../src/lib/frameBridge', () => ({
 
 const { useStore } = await import('../src/lib/store')
 const { ApiError } = await import('../src/lib/api')
-const { clearHistory, undo } = await import('../src/lib/history')
+const { clearHistory, redo, undo } = await import('../src/lib/history')
 const { framedShapesDocument, htmlVerdict, shapeVerdict, shapesInside } = await import('../src/lib/canvasGroups')
 const { saveDrawing } = await import('../src/lib/drawing')
 
@@ -371,6 +375,82 @@ describe('saveDrawing wrap', () => {
     const second = saveDrawing({ tool: 'frame', x: 500, y: 500, width: 100, height: 100 }, target)
     await Promise.all([first, second])
     expect(order).toEqual(['create', 'update', 'create'])
+  })
+
+  it('sends move copiedElements when wrapping stamped shapes, on undo/redo, and restores links on shell conflict', async () => {
+    const a = frameWith('a', rect('data-doop-id="wrp001"'), { x: 10, y: 10, z: 1, updatedAt: 3 })
+    const b = frameWith('b', rect('data-doop-id="wrp001"'), { x: 50, y: 50, z: 2, updatedAt: 4 })
+    hold(a, b)
+
+    await saveDrawing(around, target, { wrap: true })
+    expect(createFrame).toHaveBeenCalledTimes(1)
+    const createdClaim = createFrame.mock.calls[0]![1].copiedElements!
+    expect(createdClaim.reason).toBe('move')
+    expect(createdClaim.elements).toHaveLength(2)
+    const fromA = createdClaim.elements.find((e) => e.fromFrameId === 'a')!
+    const fromB = createdClaim.elements.find((e) => e.fromFrameId === 'b')!
+    expect(fromA).toEqual({ fromFrameId: 'a', fromElementId: 'wrp001', toElementId: 'wrp001' })
+    expect(fromB.fromElementId).toBe('wrp001')
+    expect(isElementId(fromB.toElementId)).toBe(true)
+    expect(fromB.toElementId).not.toBe('wrp001')
+    const wrapperId = useStore.getState().canvas!.frames[0]!.id
+
+    /* undo recreates a and b with reverse move claims from the wrapper frame before deleting the wrapper */
+    createFrame.mockClear()
+    deleteFrame.mockClear()
+    await undo()
+    expect(createFrame).toHaveBeenCalledTimes(2)
+    const undoClaims = createFrame.mock.calls.map(([, input]) => input.copiedElements)
+    expect(undoClaims).toContainEqual({
+      reason: 'move',
+      elements: [{ fromFrameId: wrapperId, fromElementId: 'wrp001', toElementId: 'wrp001' }],
+    })
+    expect(undoClaims).toContainEqual({
+      reason: 'move',
+      elements: [{ fromFrameId: wrapperId, fromElementId: fromB.toElementId, toElementId: 'wrp001' }],
+    })
+    expect(deleteFrame).toHaveBeenCalledWith(wrapperId, expect.any(Number))
+
+    /* redo recreates the wrapper with forward move claims from the recreated shells */
+    createFrame.mockClear()
+    const restoredIds = useStore
+      .getState()
+      .canvas!.frames.map((f) => f.id)
+      .sort()
+    await redo()
+    expect(createFrame).toHaveBeenCalledTimes(1)
+    const redoClaim = createFrame.mock.calls[0]![1].copiedElements!
+    expect(redoClaim.reason).toBe('move')
+    expect(redoClaim.elements.map((e) => e.fromFrameId).sort()).toEqual(restoredIds)
+
+    /* conflict when deleting a wrapped shell restores its link BEFORE stripping its copy from the wrapper */
+    clearHistory()
+    createFrame.mockClear()
+    updateFrame.mockClear()
+    deleteFrame.mockClear()
+    const c = frameWith('c', rect('data-doop-id="cnf001"'), { x: 10, y: 10, z: 1, updatedAt: 5 })
+    hold(c)
+    const order: string[] = []
+    createFrame.mockImplementationOnce((canvasId, input) => {
+      order.push('create')
+      return Promise.resolve({ ...frameWith('wrap-cnf', ''), canvasId, ...input, updatedAt: ++version } as Frame)
+    })
+    deleteFrame.mockImplementationOnce(() => {
+      order.push('delete-fail')
+      return Promise.reject(new ApiError(409, JSON.stringify({ frame: { ...c, updatedAt: 9 } })))
+    })
+    updateFrame.mockImplementation((id, patch) => {
+      order.push(`update:${id}:${patch.copiedElements ? 'claim' : 'strip'}`)
+      return Promise.resolve({ ...frameWith(id, ''), ...patch, updatedAt: ++version } as Frame)
+    })
+    await saveDrawing(around, target, { wrap: true })
+    expect(order).toEqual(['create', 'delete-fail', 'update:c:claim', 'update:wrap-cnf:strip'])
+    expect(updateFrame.mock.calls[0]![1]).toEqual({
+      copiedElements: {
+        reason: 'move',
+        elements: [{ fromFrameId: 'wrap-cnf', fromElementId: 'cnf001', toElementId: 'cnf001' }],
+      },
+    })
   })
 })
 

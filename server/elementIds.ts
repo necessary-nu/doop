@@ -148,6 +148,11 @@ export interface StampOptions {
    *  has, or the path has drifted (a script put another element before it)
    *  and the stamp is refused rather than landing on the wrong element */
   like?: string
+  /** the document as a viewer's runtime holds it, read only when `like` does not match the saved
+   *  element: the same HTML with what the integrations compose into the frame put in (their text,
+   *  their attributes; never another element in the body, so the path finds the same element).
+   *  An excerpt of the element as composed vouches as well as one of the saved element */
+  composed?: () => string
 }
 
 function textOf(node: ParentNode): string {
@@ -189,6 +194,13 @@ function matchesSnippet(el: Element, snippet: string): boolean {
   return snippet.endsWith('...') || textOf(live) === textOf(el)
 }
 
+/** Whether the excerpt describes the element the path finds in the document as composed. */
+function matchesComposed(selector: string, like: string, composed: (() => string) | undefined): boolean {
+  if (!composed) return false
+  const el = resolve(parseDocument(composed()), selector)
+  return el !== undefined && matchesSnippet(el, like)
+}
+
 /** Give the element a selector names a stable id: the one it carries, or a
  *  fresh one written into its start tag. Undefined when the selector does
  *  not resolve in this HTML (the live document had drifted, or a script made
@@ -200,7 +212,8 @@ export function stampElementId(html: string, selector: string, opts: StampOption
   const doc = parseDocument(html)
   const el = resolve(doc, selector)
   if (!el) return undefined
-  if (opts.like !== undefined && !matchesSnippet(el, opts.like)) return undefined
+  if (opts.like !== undefined && !matchesSnippet(el, opts.like) && !matchesComposed(selector, opts.like, opts.composed))
+    return undefined
   const existing = attr(el, DOOP_ATTR.id)
   if (isElementId(existing)) return { html, id: existing }
   const tag = el.sourceCodeLocation?.startTag

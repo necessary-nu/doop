@@ -1,0 +1,7 @@
+{
+  "id": "rejecting-status",
+  "name": "Rejecting status",
+  "version": "1.0.0",
+  "apiVersion": "0.17.0",
+  "server": "server.js"
+}

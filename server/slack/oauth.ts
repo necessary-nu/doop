@@ -3,7 +3,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import { and, eq, gt, lt } from 'drizzle-orm'
 import { z } from 'zod'
 import { db } from '../db/index.ts'
-import { slackInstallations, slackOAuthStates } from '../db/schema.ts'
+import { slackInstallations, slackOAuthStates } from './schema.ts'
 import { SlackError } from './client.ts'
 
 export type Installation = typeof slackInstallations.$inferSelect
@@ -111,4 +111,9 @@ export async function finishInstall(userId: string, state: string, code: string)
 export async function getInstallation(userId: string) {
   const [row] = await db.select().from(slackInstallations).where(eq(slackInstallations.userId, userId))
   return row
+}
+
+/** The installs this person started and never finished. */
+export async function dropOAuthStates(userId: string) {
+  await db.delete(slackOAuthStates).where(eq(slackOAuthStates.userId, userId))
 }

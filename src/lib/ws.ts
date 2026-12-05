@@ -2,6 +2,9 @@ import type { ClientMessage, ServerMessage } from '../../shared/types'
 import { isPeerViewport } from '../../shared/viewport'
 import { roleAllows } from '../../shared/canvasRole'
 import { canvasPages, framePageId } from '../../shared/pages'
+import { BUILD_META } from '../../shared/integrationPage'
+import type { ClientIntegration } from '../integrations'
+import { composableIntegrations, composeAsGuest, composeOnServer } from './frameCompose'
 import { getIdentity } from './identity'
 import { pageReady } from './pages'
 import { useStore } from './store'
@@ -12,7 +15,8 @@ let currentCanvasId: string | null = null
 /* joined without a session, as a guest on a link-shared canvas */
 let joinedAsGuest = false
 let retryTimer: number | null = null
-/* the server build this page first connected under; survives reconnects */
+/* the build of the page this tab loaded: the one it names (BUILD_META), else, from a server that
+   names none, the first one the room said; survives reconnects */
 let loadedBuild: string | null = null
 /* the socket has had its `init`: pages may be asked for on it */
 let joined = false
@@ -33,6 +37,7 @@ const PAGE_WAIT_MS = 30_000
 export function connect(canvasId: string, guest = false) {
   currentCanvasId = canvasId
   joinedAsGuest = guest
+  composeAsGuest(guest)
   /* a fresh attempt for a (possibly different) id — any not-found from a
      previous canvas must not leak into this one */
   useStore.getState().setCanvasNotFound(false)
@@ -41,9 +46,12 @@ export function connect(canvasId: string, guest = false) {
 
 export function disconnect() {
   currentCanvasId = null
+  joined = false
   if (retryTimer) window.clearTimeout(retryTimer)
   socket?.close()
   socket = null
+  composeOnServer([])
+  composeAsGuest(false)
 }
 
 export function sendWs(msg: ClientMessage) {
@@ -73,6 +81,7 @@ function open() {
       kind: 'user',
       pagesOnDemand: true,
       composesFrames: true,
+      composesIntegrations: composableIntegrations(),
       ...openingPage(canvasId),
     })
     useStore.getState().setConnected(true)
@@ -86,7 +95,7 @@ function open() {
     } catch {
       return
     }
-    handle(msg)
+    handle(msg, canvasId)
   }
 
   s.onclose = (ev) => {
@@ -269,7 +278,43 @@ function waitForPages(wanted: () => readonly string[] | Error): Promise<void> {
   })
 }
 
-function handle(msg: ServerMessage) {
+type RoomListener = Pick<ClientIntegration, 'id' | 'onRoomData' | 'onRoomMessage'>
+
+/* the integrations the room's data and messages go to; none until the app wires them */
+let roomListeners: () => readonly RoomListener[] = () => []
+
+/** Where the room hands integration data and messages: the app's integrations, read each time
+ *  something arrives. The app wires it as it boots (src/main.tsx); this module does not import the
+ *  registry, whose built-ins need a browser to load. */
+export function roomIntegrationsThrough(listeners: () => readonly RoomListener[]) {
+  roomListeners = listeners
+}
+
+/** Tell each integration what the room sent: one that throws is logged, and the room and the
+ *  other integrations go on. */
+function tellIntegrations(tell: (integration: RoomListener) => void) {
+  for (const integration of roomListeners()) {
+    try {
+      tell(integration)
+    } catch (error) {
+      console.error(`[integrations] ${integration.id} failed on what the room sent it`, error)
+    }
+  }
+}
+
+/** An integration's entry in `init`'s room data. Own keys only: a package's id may be any
+ *  lowercase word, `constructor` too. */
+function roomDataOf(roomData: Record<string, unknown> | undefined, id: string): unknown {
+  return roomData && Object.hasOwn(roomData, id) ? roomData[id] : undefined
+}
+
+/** The build the loaded page names in its head; null where it names none (development, a test). */
+function pageBuild(): string | null {
+  if (typeof document === 'undefined') return null
+  return document.querySelector(`meta[name="${BUILD_META}"]`)?.getAttribute('content') || null
+}
+
+function handle(msg: ServerMessage, canvasId: string) {
   const s = useStore.getState()
   const me = getIdentity().clientId
   switch (msg.type) {
@@ -278,9 +323,11 @@ function handle(msg: ServerMessage) {
          running a stale bundle — offer a reload instead of forcing one,
          so in-progress work is never yanked away */
       if (msg.serverBuild !== 'dev') {
-        if (loadedBuild === null) loadedBuild = msg.serverBuild
-        else if (loadedBuild !== msg.serverBuild) s.setUpdateReady(true)
+        loadedBuild ??= pageBuild() ?? msg.serverBuild
+        if (loadedBuild !== msg.serverBuild) s.setUpdateReady(true)
       }
+      /* packages whose room data could not be read: the server composes their part here */
+      composeOnServer(msg.integrationsComposed ?? [])
       {
         const firstJoin = s.canvas?.id !== msg.canvas.id
         /* a server from before page loading sends every page whole */
@@ -301,6 +348,9 @@ function handle(msg: ServerMessage) {
       s.setProposals(msg.proposals)
       joined = true
       requestWantedPages()
+      tellIntegrations((integration) =>
+        integration.onRoomData?.(canvasId, roomDataOf(msg.integrations, integration.id)),
+      )
       break
     case 'page:frames':
       requested.delete(msg.pageId)
@@ -309,13 +359,17 @@ function handle(msg: ServerMessage) {
     case 'page:dropped':
       s.setPageStale(msg.pageId)
       break
-    case 'page:failed':
+    case 'page:failed': {
       /* its storage is away for now: asked again while it is still the one shown */
+      const failedSocket = socket
+      const failedCanvasId = currentCanvasId
       window.setTimeout(() => {
+        if (socket !== failedSocket || currentCanvasId !== failedCanvasId) return
         requested.delete(msg.pageId)
         requestWantedPages()
       }, PAGE_RETRY_MS)
       break
+    }
     case 'role':
       s.setRole(msg.role)
       break
@@ -414,6 +468,11 @@ function handle(msg: ServerMessage) {
       break
     case 'activity':
       s.pushActivity(msg.item)
+      break
+    case 'integration':
+      tellIntegrations((integration) => {
+        if (integration.id === msg.id) integration.onRoomMessage?.(canvasId, msg.payload)
+      })
       break
   }
 }

@@ -128,6 +128,12 @@ export const canvas: Catalog['canvas'] = {
   hideCursors: 'Ocultar cursores dos colaboradores',
   showComments: 'Mostrar comentários',
   hideComments: 'Ocultar comentários',
+  showMarkers: 'Mostrar marcadores de {name}',
+  hideMarkers: 'Ocultar marcadores de {name}',
+  undoFailed: 'Não foi possível desfazer “{label}”',
+  undoFailedUnnamed: 'Não foi possível desfazer essa alteração',
+  redoFailed: 'Não foi possível refazer “{label}”',
+  redoFailedUnnamed: 'Não foi possível refazer essa alteração',
 
   gettingStarted: 'Primeiros passos',
   gettingStartedDescription: 'Dois passos para trazer seu próprio agente para o canvas.',

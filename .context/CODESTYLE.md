@@ -120,7 +120,9 @@ string. A new attribute gets its entry there first. Spelled out on purpose: test
   `bun run typecheck` runs `tsc` from the `typescript` package, which is TypeScript 7, the native (Go)
   compiler. It rejects `baseUrl` - keep path mapping in `paths` only - and ships no JavaScript compiler API:
   `import ts from 'typescript'` gives a version number and nothing else, so no script or test may parse or
-  compile with it.
+  compile with it. What needs the compiler runs its `tsc`, or reads its trees and checker through
+  `typescript/unstable/sync` (the integration API types pack and its test). Never add TypeScript 6 beside it
+  (`@typescript/typescript6` included): bun links that package's `tsc` into `node_modules/.bin` over 7's.
 - `noUncheckedIndexedAccess`: indexing an array, record, or regex match group yields
   `T | undefined`. Destructure with a default, guard with `if (!x) return`, or `?? ''` for capture
   groups; reserve `!` for indexes that are provably in range (a modulo, a checked length).

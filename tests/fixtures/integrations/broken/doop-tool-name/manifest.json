@@ -1,0 +1,7 @@
+{
+  "id": "doop-tool-name",
+  "name": "Doop tool name",
+  "version": "1.0.0",
+  "apiVersion": "0.17.0",
+  "server": "server.js"
+}

@@ -1,0 +1,77 @@
+# Publishes the types integration packages are written against to npm as
+# @doop-design/integration-api (scripts/pack-integration-api.mjs), at Doop's own version: a
+# package's manifest names the Doop it was built for as its apiVersion, and the types of that
+# Doop are the package of that version.
+#
+# It runs on Doop's release tags, the `vX.Y.Z` release-please creates for the root package. A tag
+# release-please makes with GITHUB_TOKEN starts no workflow, so release-please.yml starts this one
+# on the tag by workflow_dispatch, as it starts desktop-release.yml; a tag pushed by hand, or by
+# release-please with a PAT, starts it by itself. On a tag ref either way it checks the tag is the
+# packed version and publishes, unless npm has that version already (a second start of the same
+# tag). A manual run on a branch packs the types and uploads them as an artifact without
+# publishing, to look at what would go out.
+#
+# Publishing uses npm trusted publishing: the package names this repository and this workflow
+# file as its trusted publisher on npmjs.com, so no npm token is stored here. What npm asks for
+# (docs.npmjs.com/trusted-publishers): a GitHub-hosted runner, npm 11.5.1 or newer, `id-token:
+# write`, and a `repository.url` in the package's manifest that is this repository
+# (integration-api/package.json). The package's first publish is done by hand, since a trusted
+# publisher is set on a package that exists.
+name: Publish integration API types
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+# two starts of one tag (a PAT's push and release-please's dispatch) take turns; the second finds it published
+concurrency:
+  group: publish-integration-api-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+      # the pack type-checks the declarations it writes, at Doop's version (package.json)
+      - run: bun run pack:integration-api
+      - name: Check the tag is this version
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(node -p "require('./integration-api/dist/package.json').version")
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match Doop's version $version (expected v$version)"
+            exit 1
+          fi
+      - name: Check a package type-checks against the packed types
+        run: bun run test tests/integrationApiPack.test.ts
+      - uses: actions/upload-artifact@v7
+        with:
+          name: doop-integration-api
+          path: integration-api/dist
+      - name: Publish to npm
+        if: github.ref_type == 'tag'
+        run: |
+          npm_version=$(npm --version)
+          node -e '
+            const [major, minor, patch] = process.argv[1].split(".").map(Number)
+            if (major < 11 || (major === 11 && (minor < 5 || (minor === 5 && patch < 1)))) {
+              console.error(`::error::npm ${process.argv[1]} is too old for trusted publishing (need >= 11.5.1)`)
+              process.exit(1)
+            }
+          ' "$npm_version"
+          version=$(node -p "require('./integration-api/dist/package.json').version")
+          if npm view "@doop-design/integration-api@$version" version >/dev/null 2>&1; then
+            echo "@doop-design/integration-api@$version is published already"
+            exit 0
+          fi
+          npm publish ./integration-api/dist --access public

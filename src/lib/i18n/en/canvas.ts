@@ -130,6 +130,14 @@ export const canvas = {
   hideCursors: 'Hide multiplayer cursors',
   showComments: 'Show comments',
   hideComments: 'Hide comments',
+  /* an integration package's element markers, by the package's name */
+  showMarkers: 'Show {name} markers',
+  hideMarkers: 'Hide {name} markers',
+  /* an integration package's undo step that did not go through, by the label it gave the step */
+  undoFailed: 'Couldn’t undo “{label}”',
+  undoFailedUnnamed: 'Couldn’t undo that change',
+  redoFailed: 'Couldn’t redo “{label}”',
+  redoFailedUnnamed: 'Couldn’t redo that change',
 
   /* onboarding */
   gettingStarted: 'Getting started',

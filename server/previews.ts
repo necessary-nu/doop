@@ -78,19 +78,26 @@ export async function getImage(frame: Frame, req: ImageRequest): Promise<ImageRe
     if (!(await consumeRenderBudget(req.ip, req.isAuthenticated))) return { status: 'rate-limited' }
     /* what the render is supplied is known once it reads the frame's HTML: until then the
        stamp is the frame's version alone */
-    const stamp = renderStamp(frame)
-    pending = preview
-      ? /* renders AND persists — the next cold start serves from storage */
-        thumbs.create(frame, stamp)
-      : loadScreenshot().then(async ({ renderFrame }) => {
-          const source = await store.renderSource(frame)
+    let stamp: RenderStamp
+    if (preview) {
+      /* renders AND persists — the next cold start serves from storage; concurrent callers share
+         the in-flight render's own stamp so its dependencies and incomplete mark reach imgCache */
+      const created = thumbs.createWithStamp(frame)
+      pending = created.buf
+      stamp = created.stamp
+    } else {
+      stamp = renderStamp(frame)
+      pending = loadScreenshot().then(({ renderFrame }) =>
+        store.withRenderSource(frame, (source) => {
           stampRender(stamp, source)
           return renderFrame(source, req.scale, {
             type: req.ext === 'jpg' ? 'jpeg' : 'png',
             quality: req.quality,
             layer: req.layer,
           })
-        })
+        }),
+      )
+    }
     remember(key, pending, stamp)
   }
 
@@ -114,6 +121,7 @@ function imageKey(
  *  iframe — anonymous, so metered. Priming turns that load into a free
  *  cached serve instead of a second render against the per-IP budget. */
 export function primeImage(frame: Frame, scale: number, png: Buffer, stamp: RenderStamp): void {
+  if (stamp.incomplete) return
   remember(imageKey(frame.id, 'png', scale, '', false), Promise.resolve(png), stamp)
 }
 

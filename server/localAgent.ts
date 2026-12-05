@@ -12,7 +12,7 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import { CallToolRequestSchema, ListToolsRequestSchema, type ContentBlock } from '@modelcontextprotocol/sdk/types.js'
 import { z } from 'zod'
-import { localAgentRuns } from './localAgentRuns.ts'
+import { listedTool, localAgentRuns } from './localAgentRuns.ts'
 import { getLocalAgentPreference, saveLocalAgentPreference } from './localAgentPreferences.ts'
 import { getCliAgentPreferences, saveCliAgentPreference } from './cliAgentPreferences.ts'
 import { store } from './store.ts'
@@ -175,14 +175,10 @@ export async function handleLocalAgentMcp(req: Request<{ id: string }>, res: Res
   }
   const server = new Server({ name: 'doop', version: '1.0.0' }, { capabilities: { tools: {} } })
   server.setRequestHandler(ListToolsRequestSchema, () => ({
-    tools: run.request.tools.map((tool) => ({
-      name: tool.name,
-      description: tool.description,
-      inputSchema: tool.input_schema,
-    })),
+    tools: run.request.tools.map(listedTool),
   }))
-  server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
-    const result = await localAgentRuns.execute(id, token, params.name, params.arguments ?? {}, canExecute)
+  server.setRequestHandler(CallToolRequestSchema, async ({ params }, extra) => {
+    const result = await localAgentRuns.execute(id, token, params.name, params.arguments ?? {}, extra.signal, canExecute)
     const content: ContentBlock[] = []
     if (typeof result.content === 'string') content.push({ type: 'text', text: result.content })
     else

@@ -123,4 +123,111 @@ describe('Gemini cloud dispatch and run-scoped MCP', () => {
     expect(execute).toHaveBeenCalledOnce()
     expect((await fetch(endpoint, { method: 'POST', headers: { Authorization: `Bearer ${token}` } })).status).toBe(403)
   })
+
+  it('tells a tool call still in flight that the run is over, rather than waiting on it forever', async () => {
+    const signals: (AbortSignal | undefined)[] = []
+    let call: Promise<unknown> | undefined
+    const worker = express()
+    worker.use(express.json())
+    worker.post('/runs', (req, res) => {
+      const job: GeminiCloudJob = req.body
+      call = geminiCloudRuns.execute(job.id, job.token, 'screenshot_frame', {}, async () => true)
+      void vi.waitFor(() => expect(signals).toHaveLength(1)).then(() => res.json({ success: true, text: 'Left' }))
+    })
+    const config = { url: await listen(worker), token: 'w'.repeat(32) }
+    stubEnv('DOOP_GEMINI_CLOUD_WORKERS', JSON.stringify({ alice: config }))
+    const result = await geminiCloudRuns.start('alice', config, {
+      canvasId: 'canvas-a',
+      prompt: 'Leave mid-call',
+      system: 'Use tools',
+      maxTurns: 4,
+      tools: [{ name: 'screenshot_frame', input_schema: { type: 'object', properties: {} } }],
+      execute: (block, signal) =>
+        new Promise((resolve) => {
+          signals.push(signal)
+          signal?.addEventListener('abort', () =>
+            resolve({ type: 'tool_result', tool_use_id: block.id, content: 'stopped', is_error: true }),
+          )
+        }),
+    })
+    expect(result).toEqual({ success: true, text: 'Left' })
+    expect(signals[0]?.aborted).toBe(true)
+    expect(await call).toMatchObject({ content: 'stopped', is_error: true })
+  })
+
+  it('re-checks run authorization after awaiting canExecute so a run closed mid-check cannot execute tools', async () => {
+    let releaseCanExecute!: () => void
+    const canExecuteGate = new Promise<boolean>((resolve) => {
+      releaseCanExecute = () => resolve(true)
+    })
+    let callError: unknown
+    const execute = vi.fn(async () => ({ type: 'tool_result' as const, tool_use_id: 'tool', content: 'ok' }))
+    const worker = express()
+    worker.use(express.json())
+    worker.post('/runs', (req, res) => {
+      const job: GeminiCloudJob = req.body
+      void geminiCloudRuns
+        .execute(job.id, job.token, 'screenshot_frame', {}, () => canExecuteGate)
+        .catch((error: unknown) => {
+          callError = error
+        })
+      /* respond to end the run while canExecute is still awaiting, then resolve canExecute */
+      res.json({ success: true, text: 'Ended' })
+      setTimeout(() => releaseCanExecute(), 20)
+    })
+    const config = { url: await listen(worker), token: 'w'.repeat(32) }
+    stubEnv('DOOP_GEMINI_CLOUD_WORKERS', JSON.stringify({ alice: config }))
+    const result = await geminiCloudRuns.start('alice', config, {
+      canvasId: 'canvas-a',
+      prompt: 'Race close',
+      system: 'Use tools',
+      maxTurns: 4,
+      tools: [{ name: 'screenshot_frame', input_schema: { type: 'object', properties: {} } }],
+      execute,
+    })
+    expect(result).toEqual({ success: true, text: 'Ended' })
+    expect(callError).toBeInstanceOf(Error)
+    expect((callError as Error).message).toContain('Run access revoked')
+    expect(execute).not.toHaveBeenCalled()
+  })
+
+  it('forwards per-call cancellation signal to execute without closing the run', async () => {
+    const signals: (AbortSignal | undefined)[] = []
+    let workerError: unknown
+    const worker = express()
+    worker.use(express.json())
+    worker.post('/runs', (req, res) => {
+      void (async () => {
+        const job: GeminiCloudJob = req.body
+        const cancel = new AbortController()
+        const call = geminiCloudRuns.execute(job.id, job.token, 'screenshot_frame', {}, async () => true, cancel.signal)
+        await vi.waitFor(() => expect(signals).toHaveLength(1))
+        cancel.abort()
+        expect(await call).toMatchObject({ content: 'call-canceled', is_error: true })
+        expect(geminiCloudRuns.authorized(job.id, job.token)).toBeDefined()
+        res.json({ success: true, text: 'Continued' })
+      })().catch((error) => {
+        workerError = error
+        res.status(500).end()
+      })
+    })
+    const config = { url: await listen(worker), token: 'w'.repeat(32) }
+    stubEnv('DOOP_GEMINI_CLOUD_WORKERS', JSON.stringify({ alice: config }))
+    const result = await geminiCloudRuns.start('alice', config, {
+      canvasId: 'canvas-a',
+      prompt: 'Cancel call',
+      system: 'Use tools',
+      maxTurns: 4,
+      tools: [{ name: 'screenshot_frame', input_schema: { type: 'object', properties: {} } }],
+      execute: (block, signal) =>
+        new Promise((resolve) => {
+          signals.push(signal)
+          signal?.addEventListener('abort', () =>
+            resolve({ type: 'tool_result', tool_use_id: block.id, content: 'call-canceled', is_error: true }),
+          )
+        }),
+    })
+    expect(workerError).toBeUndefined()
+    expect(result).toEqual({ success: true, text: 'Continued' })
+  })
 })

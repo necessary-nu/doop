@@ -354,7 +354,7 @@ describe('design tokens on frame writes', () => {
 
   it('copies tokens with a duplicated canvas', async () => {
     const canvasId = setup()
-    const copy = (await store.duplicateCanvas(canvasId, 'kevin', 'kevin'))!
+    const copy = (await store.duplicateCanvas(canvasId, 'kevin', 'kevin'))!.canvas
     expect(copy.tokens?.map((t) => t.name)).toEqual(['--color-ink', '--color-primary', '--spacing-4'])
   })
 })

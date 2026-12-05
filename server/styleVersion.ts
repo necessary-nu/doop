@@ -4,13 +4,14 @@ import type { Frame } from '../shared/types.ts'
  * Whether a render of a frame is still current. A frame's own version is its
  * `updatedAt`; what the canvas supplies to it (token values, its components'
  * stylesheets, and their markup: a frame stores a reference to a component,
- * not its markup) changes without the frame being written, so a render also
- * records what it was supplied: the tokens the document names and the
- * components it uses, with the version each had. Versions are counters per
- * canvas, moved by the store when a token or a component's rules change. A
- * render is then retired by a change to something that frame uses, and by
- * nothing else on the canvas, and the check reads no frame HTML: the
- * dependencies were taken when the render read it.
+ * not its markup) and what an integration composes into it change without the
+ * frame being written, so a render also records what it was supplied: the
+ * tokens the document names, the components it uses and the keys integrations
+ * name for it, with the version each had. Versions are counters per canvas,
+ * moved by the store when a token or a component's rules change and by an
+ * integration's `doop.bumpRender`. A render is then retired by a change to
+ * something that frame uses, and by nothing else on the canvas, and the check
+ * reads no frame HTML: the dependencies were taken when the render read it.
  *
  * In memory: after a restart every cached render is unknown, as it always was.
  */
@@ -19,6 +20,8 @@ import type { Frame } from '../shared/types.ts'
 export const THEMES_DEPENDENCY = 'themes'
 export const tokenDependency = (name: string) => `token:${name}`
 export const componentDependency = (id: string) => `component:${id}`
+/** what an integration's `compose.renderKeys` named, retired by its `doop.bumpRender` */
+export const integrationDependency = (integrationId: string, key: string) => `integration:${integrationId}:${key}`
 
 const versions = new Map<string, Map<string, number>>()
 
@@ -47,6 +50,9 @@ export interface RenderStamp {
   rendered?: number
   dependencies?: readonly string[]
   versions?: string
+  /** the render was made while an integration's data for the frame had not arrived (its
+   *  `loadPages` failed or ran past its bound): never current, and never kept as the thumbnail */
+  incomplete?: true
 }
 
 export function renderStamp(frame: Pick<Frame, 'updatedAt' | 'rendered'>): RenderStamp {
@@ -65,6 +71,7 @@ export function stampCurrent(
   frame: Pick<Frame, 'canvasId' | 'updatedAt' | 'rendered'>,
   stamp: RenderStamp | undefined,
 ): boolean {
-  if (!stamp || stamp.updatedAt !== frame.updatedAt || stamp.rendered !== frame.rendered) return false
+  if (!stamp || stamp.incomplete || stamp.updatedAt !== frame.updatedAt || stamp.rendered !== frame.rendered)
+    return false
   return !stamp.dependencies || versionsOf(frame.canvasId, stamp.dependencies) === stamp.versions
 }

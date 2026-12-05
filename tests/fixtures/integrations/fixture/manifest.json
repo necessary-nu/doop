@@ -1,0 +1,10 @@
+{
+  "id": "fixture",
+  "name": "Fixture",
+  "version": "1.0.0",
+  "apiVersion": "0.17.0",
+  "server": "server.js",
+  "client": "client.js",
+  "css": "client.css",
+  "migrations": "migrations"
+}

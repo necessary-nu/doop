@@ -3,8 +3,10 @@
 # On every push to main, release-please opens (or refreshes) a "chore(main):
 # release x.y.z" PR that bumps package.json, updates CHANGELOG.md, and lists
 # the feat/fix commits since the last release. Merging that PR creates the
-# `vX.Y.Z` tag and a GitHub Release with those notes. Tag, notes and a
-# Discord post only — nothing is built or deployed from it.
+# `vX.Y.Z` tag and a GitHub Release with those notes, posts to Discord, and
+# publishes the integration API types at that version: the integration-api
+# job starts publish-integration-api.yml on the tag by workflow_dispatch, since
+# a tag made with GITHUB_TOKEN starts no workflow. Nothing is deployed from it.
 #
 # The desktop shell is a second package (desktop/): commits touching it get
 # their own "chore(main): release desktop x.y.z" PR that bumps the version in
@@ -100,6 +102,29 @@ jobs:
             gh pr edit "$number" --repo "$GITHUB_REPOSITORY" \
               --remove-label 'autorelease: pending' --add-label 'autorelease: tagged'
           done
+
+  integration-api:
+    needs: release-please
+    # also when the relabel step failed: a re-run would not cut the release again, so its types would never go out
+    if: ${{ !cancelled() && needs.release-please.outputs.release_created == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Start publishing the integration API types on the release tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.release-please.outputs.tag_name }}
+        run: |
+          # its own assignment, so a failed lookup stops the step (bash -e) rather than reading as "not started"
+          runs=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow publish-integration-api.yml --branch "$TAG" \
+            --json databaseId --jq 'length')
+          if [ "$runs" -gt 0 ]; then
+            echo "$TAG is already publishing"
+          else
+            echo "Starting Publish integration API types on $TAG"
+            gh workflow run publish-integration-api.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG"
+          fi
 
   announce:
     needs: release-please
