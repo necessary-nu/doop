@@ -45,6 +45,10 @@ function byoText(allowance: Allowance, t: Translate, provider: RunnerProvider | 
   if (kind === 'gemini-cloud') return t('home.meterGeminiCloud')
   if (kind === 'claude-local') return t('home.meterClaudeLocal')
   if (isLocalProvider(kind)) return t('home.meterCliAgent', { agent: RUNNER_NAMES[kind] })
+  if (kind === 'antigravity') return t('home.meterAntigravity')
+  if (kind === 'claude-acp') return t('home.meterClaudeAcp')
+  if (kind === 'codex-acp') return t('home.meterCodexAcp')
+  if (kind === 'mistral-acp') return t('home.meterMistralAcp')
   if (kind === 'chatgpt' || !kind) return t('home.meterChatgpt')
   if (isCustomProviderKind(kind)) {
     const custom = (provider ? name : undefined) ?? allowance.byoName
@@ -62,10 +66,12 @@ export function meterText(
   t: Translate = translate,
   provider?: RunnerProvider,
   providerName?: string,
+  serverTier?: boolean,
 ): string | null {
   if (!allowance) return null
-  if (allowance.byoModel) return byoText(allowance, t, provider, providerName)
-  if (allowance.limit <= 0) return t('home.meterNoFreeTier')
+  if (allowance.byoModel && !serverTier) return byoText(allowance, t, provider, providerName)
+  if (allowance.limit < 0) return t('home.meterUnlimited')
+  if (allowance.limit === 0) return t('home.meterNoFreeTier')
   const left = Math.max(0, allowance.limit - allowance.used)
   return left === 0 ? t('home.meterUsedUp') : t('home.meterLeft', { left, count: allowance.limit })
 }

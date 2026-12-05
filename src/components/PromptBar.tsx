@@ -129,11 +129,11 @@ async function sendPrompt(args: {
      against the server first, since the cached allowance can be stale
      (an account connected in another tab). The server enforces either
      way, so an unreachable check just falls through. Text stays in place. */
-  if (allowance && !allowance.byoModel && allowance.used >= allowance.limit) {
+  if (allowance && !allowance.byoModel && allowance.limit >= 0 && allowance.used >= allowance.limit) {
     setSend({ canvasId, status: 'busy' })
     const fresh = await api.agentAllowance().catch(() => null)
     setSend(null)
-    if (fresh && !fresh.byoModel && fresh.used >= fresh.limit) {
+    if (fresh && !fresh.byoModel && fresh.limit >= 0 && fresh.used >= fresh.limit) {
       store.setLimitWall(true)
       return
     }
@@ -275,7 +275,7 @@ export function PromptBar({ canvasId }: { canvasId: string }) {
     /* the store keeps the draft per canvas, so leaving to add a skill loses nothing */
     offerNew: true,
   })
-  const meter = meterText(allowance, t, pickedProvider, picked?.runner.name)
+  const meter = meterText(allowance, t, pickedProvider, picked?.runner.name, picked?.runner.serverTier)
 
   useLayoutEffect(() => {
     if (inputRef.current) autosize(inputRef.current)

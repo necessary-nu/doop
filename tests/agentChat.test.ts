@@ -48,6 +48,22 @@ beforeEach(() => {
 })
 
 describe('recordWorkReply', () => {
+  it('projects transient progress only to the current sweep without completing or persisting work', () => {
+    const card = actions.addQueuedCard(canvasId, 'Draw a hero', 'Kevin', ['doop'], [], 'u1')!
+    const count = saved.tasks.length
+    const previous = actions.harnessProgress(canvasId, [card.id], [])
+    const current = actions.harnessProgress(canvasId, [card.id], [])
+    previous({ version: 1, runId: 'old', sequence: 1, payload: { kind: 'text', text: 'stale' } })
+    expect(card.acpProgress).toBeUndefined()
+    current({ version: 1, runId: 'new', sequence: 1, payload: { kind: 'text', text: 'Drawing' } })
+    expect(card.acpProgress?.text).toBe('Drawing')
+    current({ version: 1, runId: 'new', sequence: 2, payload: { kind: 'result', success: true, text: 'Done' } })
+    expect(card.acpProgress?.terminal).toBe(true)
+    expect(card.endedAt).toBeUndefined()
+    expect(card.reply).toBeUndefined()
+    expect(saved.tasks).toHaveLength(count)
+    expect(chatTurns([card], [], 'u1')[0]?.acpProgress?.text).toBe('Drawing')
+  })
   it('keeps the closing words on the card, saves and broadcasts it', () => {
     const card = actions.addQueuedCard(canvasId, 'Make the hero bolder', 'Kevin', ['doop'], [], 'u1')!
     actions.recordWorkReply(canvasId, { cardIds: [card.id], feedbackIds: [] }, '  Bolder headline, tighter hero.  ')

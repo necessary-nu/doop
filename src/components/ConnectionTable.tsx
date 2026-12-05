@@ -198,6 +198,7 @@ export function AvailableRow({
   mark,
   name,
   sub,
+  tag,
   action,
   panel,
   open = false,
@@ -205,6 +206,7 @@ export function AvailableRow({
   mark: ReactNode
   name: string
   sub?: ReactNode
+  tag?: ReactNode
   action?: ReactNode
   panel?: ReactNode
   open?: boolean
@@ -215,7 +217,7 @@ export function AvailableRow({
         <span aria-hidden className="flex-none">
           {mark}
         </span>
-        <RowName name={name} sub={sub} />
+        <RowName name={name} sub={sub} badges={tag} />
         {action && <div className="flex-none">{action}</div>}
       </div>
       {panel && open && <RowPanel>{panel}</RowPanel>}

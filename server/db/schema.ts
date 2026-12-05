@@ -962,6 +962,27 @@ export const localAgentPreferences = pgTable('local_agent_preferences', {
   effort: text('effort'),
 })
 
+/** Hosted ACP worker connections (both instance-wide '__instance__' and per-user). Credentials stay on the worker. */
+export const acpConnections = pgTable(
+  'acp_connections',
+  {
+    runtime: text('runtime').notNull(),
+    ownerId: text('owner_id').notNull(),
+    enabled: boolean('enabled').notNull().default(false),
+    generation: text('generation').notNull(),
+    hostBinding: text('host_binding').notNull(),
+    model: text('model'),
+    effort: text('effort'),
+    allowedModels: jsonb('allowed_models').$type<string[] | null>(),
+    maxEffort: text('max_effort'),
+    pendingDelete: boolean('pending_delete').notNull().default(false),
+    catalog: jsonb('catalog').$type<import('../../shared/acp.ts').AcpCatalog>().notNull(),
+    checkedAt: bigint('checked_at', { mode: 'number' }).notNull(),
+    updatedBy: text('updated_by'),
+  },
+  (t) => [primaryKey({ columns: [t.runtime, t.ownerId] })],
+)
+
 /** A CLI agent on the person's desktop (OpenCode), driven over ACP: on or
  *  off, the model its tasks run on (`default` = the CLI's own) and the model
  *  ids the CLI listed when the desktop last asked it. Its providers and

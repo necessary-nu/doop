@@ -2183,6 +2183,15 @@ data-doop-webfonts>` for the roster families the frame names and does not load i
   worker runs official Gemini CLI headlessly, with Google credentials retained in its own volume.
   `workers/gemini/Dockerfile` builds the worker. Setup and limitations: `docs/gemini-cloud-pilot.md`.
   `DOOP_GEMINI_CLOUD_WORKERS` enables operator-managed routing and BYO metering; unset by default.
+- Hosted ACP workers (`antigravity`, `claude-acp`, `codex-acp`, `mistral-acp`): `server/acpClient.ts`
+  drives the pinned `@agentclientprotocol/sdk` over stdio; `server/acpAgent.ts` and
+  `server/acpWorker.ts` (`server/acpWorkerMain.ts`) run fresh restricted sessions in isolated
+  per-runtime containers (`workers/{antigravity,claude,codex,mistral}/Dockerfile`, opt-in in
+  `docker-compose.yml` via `profiles: [acp, <runtime>]`). `server/acpRuns.ts` and `server/acpMcp.ts`
+  own scoped MCP credentials and bounded NDJSON event streams; `server/acpConnections.ts` persists
+  both instance-wide (`/admin` policy: default runtime, `allowedModels`, `maxEffort`) and per-user
+  BYO (`/settings`) connections in `acp_connections` with isolated `${HOME}/profiles/<key>` homes.
+  Setup, isolation findings and acceptance limits: `docs/antigravity-worker.md`.
 
 - Shutdown (`server/index.ts`, `persist.flush`): on SIGTERM the server stops taking connections and requests,
   writes everything it has waiting (debounced frames, version and component writes, background row writes, the

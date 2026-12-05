@@ -41,6 +41,12 @@ import type { LocaleConfig } from '../shared/locales.ts'
 import { FIRST_CANVAS_PATH, SIGNUP_PARAM, parseSignupMethod } from '../shared/firstCanvas.ts'
 import { localAgentRouter, handleLocalAgentMcp, wake as wakeUserWork } from './localAgent.ts'
 import { handleGeminiCloudMcp } from './geminiCloudMcp.ts'
+import { handleAcpMcp } from './acpMcp.ts'
+import { acpRouter } from './routes/acp.ts'
+import { getAcpConnection, startAcpCleanupRetry } from './acpConnections.ts'
+import { acpHostFor } from './acpHost.ts'
+import { isAcpServerTierActive } from './agentModel.ts'
+import { isAcpRuntime } from '../shared/acp.ts'
 import { analyticsConfig } from './analytics.ts'
 import { mailSentTo } from './mailer.ts'
 import { emailChangeAvailable } from './emailChange.ts'
@@ -152,7 +158,7 @@ import { customProvidersRouter, modelAccountsRouter } from './routes/modelAccoun
 import { setStoredDefault } from './agentDefaults.ts'
 import { exceedsCardTargetLimit, MAX_CARD_TARGETS } from '../shared/cardScope.ts'
 import { isAutomationCard } from '../shared/automations.ts'
-import { isRunnerProvider } from '../shared/agentRunner.ts'
+import { isRunnerProvider, parseRunnerPick } from '../shared/agentRunner.ts'
 import { mentionedRole } from '../shared/agents.ts'
 import { hydrateCustomAgents, rosterFor, teamOfCanvas } from './customAgents.ts'
 import { customAgentsRouter } from './customAgentRoutes.ts'
@@ -1306,6 +1312,9 @@ mountAgentApi(app)
 app.all('/gemini-cloud/mcp/:id', (req, res, next) => {
   handleGeminiCloudMcp(req, res).catch(next)
 })
+app.all('/acp/mcp/:id', (req, res, next) => {
+  handleAcpMcp(req, res).catch(next)
+})
 app.all('/local-agent/mcp/:id', (req, res, next) => {
   handleLocalAgentMcp(req, res).catch(next)
 })
@@ -1898,14 +1907,27 @@ app.put('/api/agent-runners/default', async (req, res) => {
   if (!isRunnerProvider(provider)) return res.status(400).json({ error: 'unknown connection' })
   try {
     const userId = req.user!.id
-    const local = localAgentKindOf(provider)
-    const account = isLocalProvider(provider) ? null : await modelAccounts.getAccount(userId, provider)
-    const usable =
-      local === 'claude'
-        ? (await getLocalAgentPreference(userId)).enabled
-        : local
-          ? (await getCliAgentPreferences(userId))[local].enabled
-          : account?.enabled && modelAccounts.runsAgent(account)
+    let usable: boolean
+    if (isLocalProvider(provider)) {
+      const local = localAgentKindOf(provider)
+      usable =
+        local === 'claude'
+          ? (await getLocalAgentPreference(userId)).enabled
+          : !!local && (await getCliAgentPreferences(userId))[local].enabled
+    } else if (isAcpRuntime(provider)) {
+      let binding: string | undefined
+      try {
+        binding = acpHostFor(provider)?.binding
+      } catch {
+        binding = undefined
+      }
+      usable = binding
+        ? await getAcpConnection(provider, userId).then((row) => !!row?.enabled && row.hostBinding === binding)
+        : false
+    } else {
+      const account = await modelAccounts.getAccount(userId, provider)
+      usable = !!account?.enabled && modelAccounts.runsAgent(account)
+    }
     if (!usable) return res.status(400).json({ error: 'connect and switch that on first' })
     await setStoredDefault(userId, provider)
     res.json(await accountsView(userId))
@@ -1916,6 +1938,7 @@ app.put('/api/agent-runners/default', async (req, res) => {
 })
 
 app.use('/api/model-account', modelAccountsRouter)
+app.use('/api/acp', acpRouter(wakeUserWork))
 app.use('/api/custom-providers', customProvidersRouter)
 
 /* ---- which image model generate_image draws with (the shared registry;
@@ -2520,6 +2543,14 @@ async function withConnectionLock<T>(connectionId: string, fn: () => Promise<T>)
 app.post('/api/canvases/:id/github/:connId/import', async (req, res) => {
   const c = requireDurableCanvas(req, res, req.params.id)
   if (!c) return
+  const userConnections = await readConnections(req.user!.id)
+  if (
+    isAcpRuntime(userConnections.default) ||
+    (!userConnections.default && !geminiCloudWorkerFor(req.user!.id) && (await isAcpServerTierActive()))
+  )
+    return res.status(409).json({
+      error: 'Hosted ACP runtimes support canvas tasks only. Connect an API provider before importing a repository.',
+    })
   // The pilot owns this user's routing. Reject before analysis, metering or
   // queueing instead of accepting cards that its canvas-only harness cannot run.
   if (geminiCloudWorkerFor(req.user!.id)) {
@@ -4033,7 +4064,7 @@ app.post('/api/canvases/:id/cards', async (req, res) => {
   if (exceedsCardTargetLimit(req.body?.scope)) {
     return res.status(400).json({ error: `Select up to ${MAX_CARD_TARGETS} targets per prompt` })
   }
-  const gate = await allowance.consumeResidentTask(req.user!.id)
+  const gate = await allowance.consumeResidentTask(req.user!.id, parseRunnerPick(req.body?.runner))
   if (!gate.ok) {
     return res.status(403).json({ error: 'resident_limit', used: gate.used, limit: gate.limit })
   }
@@ -4068,12 +4099,15 @@ app.post('/api/canvases/:canvasId/cards/:id/retry', async (req, res) => {
   if ((existing.kind || isAutomationCard(existing)) && existing.queuedByUserId !== req.user!.id) {
     return res.status(403).json({ error: 'only the person who started this card can retry it' })
   }
-  const gate = await allowance.consumeResidentTask(req.user!.id)
+  const gate = await allowance.consumeResidentTask(req.user!.id, existing.runner)
   if (!gate.ok) {
     return res.status(403).json({ error: 'resident_limit', used: gate.used, limit: gate.limit })
   }
   const card = actions.retryCard(req.params.canvasId, req.params.id, req.user!.name, req.user!.id)
-  if (!card) return res.status(404).json({ error: 'card not found' })
+  if (!card) {
+    await allowance.refundResidentTask(gate, req.user!.id)
+    return res.status(404).json({ error: 'card not found' })
+  }
   res.json(card)
 })
 
@@ -4090,12 +4124,16 @@ app.post('/api/tasks/:id/feedback', async (req, res) => {
   if (!requireCanvas(req, res, canvasId, 'edit')) return
   const text = String(req.body?.text ?? '').trim()
   if (!text) return res.status(400).json({ error: 'empty text' })
-  const gate = await allowance.consumeResidentTask(req.user!.id)
+  const parentRunner = actions.getTasks(canvasId).find((t) => t.id === req.params.id)?.runner
+  const gate = await allowance.consumeResidentTask(req.user!.id, parentRunner)
   if (!gate.ok) {
     return res.status(403).json({ error: 'resident_limit', used: gate.used, limit: gate.limit })
   }
   const fb = actions.addTaskFeedback(req.params.id, req.user!.name, text, req.user!.id)
-  if (!fb) return res.status(404).json({ error: 'task not found or empty text' })
+  if (!fb) {
+    await allowance.refundResidentTask(gate, req.user!.id)
+    return res.status(404).json({ error: 'task not found or empty text' })
+  }
   res.json(fb)
 })
 
@@ -4103,11 +4141,17 @@ app.post('/api/feedback/:id/retry', async (req, res) => {
   const found = actions.findFeedback(req.params.id)
   if (!found) return res.status(404).json({ error: 'feedback not found' })
   if (!requireCanvas(req, res, found.canvasId, 'edit')) return
-  const gate = await allowance.consumeResidentTask(req.user!.id)
+  const inheritedRunner = found.runner ?? actions.getTasks(found.canvasId).find((t) => t.id === found.taskId)?.runner
+  const gate = await allowance.consumeResidentTask(req.user!.id, inheritedRunner)
   if (!gate.ok) {
     return res.status(403).json({ error: 'resident_limit', used: gate.used, limit: gate.limit })
   }
-  res.json(actions.retryTaskFeedback(req.params.id, req.user!.name, req.user!.id))
+  const retried = actions.retryTaskFeedback(req.params.id, req.user!.name, req.user!.id)
+  if (!retried) {
+    await allowance.refundResidentTask(gate, req.user!.id)
+    return res.status(404).json({ error: 'feedback not found' })
+  }
+  res.json(retried)
 })
 
 app.get('/api/frames/:id/screenshot.png', async (req, res) => {
@@ -4778,6 +4822,7 @@ server.listen({ port: PORT, host: HOST }, () => {
   /* automations fire from here: one tick a minute over the due rows */
   startScheduler()
   startMcpTokenPrune()
+  startAcpCleanupRetry()
   for (const extension of extensions) {
     if (extension.startWorker) void awaitedHook(extension.id, 'startWorker', () => extension.startWorker!())
   }

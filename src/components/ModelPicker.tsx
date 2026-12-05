@@ -29,9 +29,16 @@ import {
 import { MenuButton } from './ui/menu-button'
 
 /* the brand mark each connection's models wear in the picker */
+import { isAcpRuntime } from '../../shared/acp'
+
+/* the brand mark each connection's models wear in the picker */
 const PROVIDER_MARK: Partial<Record<RunnerProvider, Brand>> = {
   'claude-local': 'claude',
+  'claude-acp': 'claude',
   'opencode-local': 'opencode',
+  antigravity: 'gemini',
+  'codex-acp': 'openai',
+  'mistral-acp': 'mistral',
   'anthropic-key': 'claude',
   chatgpt: 'openai',
   'openai-key': 'openai',
@@ -89,7 +96,10 @@ export function ModelPicker({ disabled = false }: { disabled?: boolean }) {
   const resolved = resolveRunnerPick(runners, stored)
   /* the picked account's live catalog, asked for once the menu opens; the
      other connections show their curated menus */
-  const liveKind = resolved && !isLocalProvider(resolved.runner.provider) ? resolved.runner.provider : undefined
+  const liveKind =
+    resolved && !isLocalProvider(resolved.runner.provider) && !isAcpRuntime(resolved.runner.provider)
+      ? resolved.runner.provider
+      : undefined
   const catalog = useAgentModels(liveKind, open)
   /* The live catalog is also the metadata used when the composer submits a
      task. Keep that external store current when a model's efforts change. */
@@ -162,9 +172,13 @@ export function ModelPicker({ disabled = false }: { disabled?: boolean }) {
           <>
             {runners.runners.map((runner) => (
               <Fragment key={runner.provider}>
-                {/* one connection needs no name; several are told apart by theirs */}
+                {/* one personal connection needs no name; several (or instance workers) are labelled */}
                 <DropdownMenuCaption>
-                  {runners.runners.length > 1 ? runner.name : t('models.model')}
+                  {runner.serverTier
+                    ? t('panels.modelServerTier', { name: runner.name })
+                    : runners.runners.length > 1
+                      ? runner.name
+                      : t('models.model')}
                 </DropdownMenuCaption>
                 <DropdownMenuRadioGroup
                   value={resolved?.runner.provider === runner.provider ? (resolved.pick.model ?? '') : ''}
@@ -191,7 +205,11 @@ export function ModelPicker({ disabled = false }: { disabled?: boolean }) {
                     return {
                       id: e.id,
                       name: name ? t(name) : e.name,
-                      blurb: blurb ? t(blurb) : t('models.effortServerDefault'),
+                      blurb: blurb
+                        ? t(blurb)
+                        : isAcpRuntime(resolved.runner.provider)
+                          ? ''
+                          : t('models.effortServerDefault'),
                     }
                   })}
                   effort={resolved.pick.effort}

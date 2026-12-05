@@ -56,6 +56,10 @@ describe('server/env.ts', () => {
     expect(() => stubEnv('BETTER_AUTH_URL', 'doop.example')).toThrow(/BETTER_AUTH_URL: Invalid URL/)
     stubEnv('BETTER_AUTH_URL', undefined)
     expect(() => stubEnv('DOOP_AGENT_PROVIDER', 'openai')).toThrow(/DOOP_AGENT_PROVIDER/)
+    stubEnv('DOOP_AGENT_PROVIDER', undefined)
+    stubEnv('RESIDENT_TASK_LIMIT', '-1')
+    expect(env.RESIDENT_TASK_LIMIT).toBe(-1)
+    expect(() => stubEnv('RESIDENT_TASK_LIMIT', '-2')).toThrow(/RESIDENT_TASK_LIMIT/)
   })
 
   it('refuses a stall log threshold that comes after the exit threshold', () => {

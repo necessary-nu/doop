@@ -8,6 +8,7 @@ import {
 } from '../shared/localAgent.ts'
 
 import type { ToolAnnotations } from '@modelcontextprotocol/sdk/types.js'
+import type { AcpEvent } from '../shared/acp.ts'
 
 /** A tool as a harness lists it over MCP, which carries a title and annotations where a model API takes neither. */
 export type HarnessTool = Anthropic.Tool & { title?: string; annotations?: ToolAnnotations }
@@ -22,7 +23,6 @@ export function listedTool({ name, title, description, input_schema, annotations
     ...(annotations ? { annotations } : {}),
   }
 }
-
 export interface LocalHarnessRequest {
   canvasId: string
   prompt: string
@@ -34,6 +34,7 @@ export interface LocalHarnessRequest {
   /** fires when the run's work is stopped, so the run ends now rather than
    *  on the next expiry sweep */
   signal?: AbortSignal
+  onProgress?: (event: AcpEvent) => void
   /** one tool call; `closing` fires when the relay closes the run, so a call that can stop (an integration's) does,
    *  and the close, which waits for the call in flight, is not held up by one that never answers */
   execute: (block: Anthropic.ToolUseBlockParam, closing?: AbortSignal) => Promise<Anthropic.ToolResultBlockParam>

@@ -35,6 +35,10 @@ vi.mock('../server/agentModel.ts', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../server/agentModel.ts')>()),
   pickModel: mocks.pickModel,
 }))
+vi.mock('../server/auth.ts', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../server/auth.ts')>()),
+  isBanned: async () => false,
+}))
 
 const actions = await import('../server/actions.ts')
 const { store } = await import('../server/store.ts')

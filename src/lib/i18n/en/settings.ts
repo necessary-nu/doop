@@ -1,6 +1,10 @@
 /** /settings: its rail, pane headings and the Appearance pane. */
 export const settings = {
   sectionLabel: 'Settings',
+  adminHint: 'Looking for instance-wide configuration?',
+  adminHintLink: 'Open Admin',
+  adminAgentHint: 'These connections apply only to your account. Looking for instance-wide Doop Agent settings?',
+  adminAgentHintLink: 'Open Admin → Doop Agent',
   backToCanvases: 'Back to canvases',
   backToCanvas: 'Back to canvas',
   canvases: 'Canvases',
@@ -28,6 +32,7 @@ export const settings = {
 
   freeTasksLeftLabel: 'Free Doop Agent tasks left',
   meterGeminiCloud: 'Gemini cloud pilot selected — connection managed by your operator.',
+  meterUnlimited: 'Unlimited Doop Agent tasks on this instance.',
   meterNoFreeTasks: 'No free tasks on this server — connect an account to use the Doop Agent.',
   meterUsedUp: 'Your free tasks are used up.',
   meterLeft: { one: '{left} of {count} free task left.', other: '{left} of {count} free tasks left.' },

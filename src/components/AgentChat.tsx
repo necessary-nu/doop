@@ -80,10 +80,37 @@ function AgentAnswer({ turn }: { turn: ChatTurn }) {
      the card until its own replaces it; while it runs, that one is stale */
   if (turn.state === 'working')
     return (
-      <span className="flex items-center gap-2 text-ink-faint">
-        <DotMatrix />
-        {t('panels.chatWorking')}
-      </span>
+      <>
+        {turn.acpProgress?.model && <span className="text-caption text-ink-faint">{turn.acpProgress.model}</span>}
+        {turn.acpProgress?.text && <p className="break-words whitespace-pre-wrap">{turn.acpProgress.text}</p>}
+        {turn.acpProgress && turn.acpProgress.tools.length > 0 && (
+          <ul className="text-caption text-ink-faint">
+            {turn.acpProgress.tools.slice(-5).map((tool) => (
+              <li key={tool.id}>
+                {tool.title === 'Tool' ? t('models.antigravityTool') : tool.title} ·{' '}
+                {t(
+                  tool.status === 'completed'
+                    ? 'models.antigravityCompleted'
+                    : tool.status === 'failed'
+                      ? 'models.antigravityFailed'
+                      : 'models.antigravityWorking',
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
+        {turn.acpProgress && turn.acpProgress.plan.length > 0 && (
+          <ul className="text-caption text-ink-faint">
+            {turn.acpProgress.plan.map((entry, index) => (
+              <li key={index}>{entry.text}</li>
+            ))}
+          </ul>
+        )}
+        <span className="flex items-center gap-2 text-ink-faint">
+          <DotMatrix />
+          {t('panels.chatWorking')}
+        </span>
+      </>
     )
   const failure = turn.state === 'failed' && (
     <p className="break-words text-accent-ink">{turn.failureReason ?? t('panels.activityTaskUnfinished')}</p>

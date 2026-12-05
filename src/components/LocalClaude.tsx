@@ -27,6 +27,7 @@ import {
 import { useT, type PlainMessageKey, type Translate } from '../lib/i18n'
 import { Button } from './ui/button'
 import { AvailableRow, ConnectionRow, ModelSelect } from './ConnectionTable'
+import { Badge } from './ui/badge'
 import { Input } from './ui/input'
 import { Switch } from './ui/switch'
 import { Modal, ModalActions, ModalLede, ModalTitle } from './ui/modal'
@@ -116,6 +117,7 @@ function DesktopOnlyClaudeRow({ active }: { active: boolean }) {
     <AvailableRow
       mark={<AppIcon brand="claude-code" />}
       name={t('models.claudePlan')}
+      tag={<Badge>{t('models.methodLocalCli')}</Badge>}
       sub={active ? t('models.waitingDesktop') : t('models.desktopOnly')}
       action={
         <a
@@ -185,6 +187,7 @@ function BrowserPlanRow({ isDefault = false, onMakeDefault, onChange }: PlanRowP
     <ConnectionRow
       mark={<AppIcon brand="claude-code" />}
       name={t('models.claudePlan')}
+      tag={<Badge>{t('models.methodLocalCli')}</Badge>}
       sub={
         online === null
           ? t('models.planRunsOnDesktop')
@@ -505,6 +508,7 @@ export function LocalClaudeRow({ isDefault = false, onMakeDefault, onChange }: P
       <AvailableRow
         mark={<AppIcon brand="claude-code" />}
         name={t('models.claudePlan')}
+        tag={<Badge>{t('models.methodLocalCli')}</Badge>}
         sub={t(canChooseLogin() ? 'models.claudePlanAnyLoginShort' : 'models.claudePlanShort')}
         action={
           /* a shell without the CLI bridge can only point at an update, in the panel */
@@ -532,6 +536,7 @@ export function LocalClaudeRow({ isDefault = false, onMakeDefault, onChange }: P
       <ConnectionRow
         mark={<AppIcon brand="claude-code" />}
         name={t('models.claudePlan')}
+        tag={<Badge>{t('models.methodLocalCli')}</Badge>}
         sub={login ? `${t('models.thisComputer')} · ${login}` : t('models.thisComputer')}
         state={active ? 'on' : 'off'}
         isDefault={isDefault}

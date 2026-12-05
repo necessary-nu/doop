@@ -1,4 +1,5 @@
 import { z } from 'zod'
+export { httpOrigin } from './httpOrigin.ts'
 
 export const GEMINI_CLOUD_TIMEOUT_MS = 30 * 60_000
 
@@ -15,18 +16,3 @@ export const geminiCloudResultSchema = z.object({
   success: z.boolean(),
   text: z.string().max(100_000),
 })
-
-export function httpOrigin(value: string): string {
-  const url = new URL(value)
-  if (
-    !['https:', 'http:'].includes(url.protocol) ||
-    url.username ||
-    url.password ||
-    url.search ||
-    url.hash ||
-    url.pathname !== '/'
-  ) {
-    throw new Error('Expected an HTTP(S) origin without credentials or a path')
-  }
-  return url.origin
-}

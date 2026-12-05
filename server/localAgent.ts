@@ -178,7 +178,14 @@ export async function handleLocalAgentMcp(req: Request<{ id: string }>, res: Res
     tools: run.request.tools.map(listedTool),
   }))
   server.setRequestHandler(CallToolRequestSchema, async ({ params }, extra) => {
-    const result = await localAgentRuns.execute(id, token, params.name, params.arguments ?? {}, extra.signal, canExecute)
+    const result = await localAgentRuns.execute(
+      id,
+      token,
+      params.name,
+      params.arguments ?? {},
+      extra.signal,
+      canExecute,
+    )
     const content: ContentBlock[] = []
     if (typeof result.content === 'string') content.push({ type: 'text', text: result.content })
     else

@@ -90,6 +90,7 @@ import {
 } from '../shared/designTokens.ts'
 import { emitCanvasEvent } from './events.ts'
 import type { ElementRef, ElementsCopied, FrameRef, FramesCopied, FrameWrite, ServerExtension } from './extensions.ts'
+import { applyAcpEvent, type AcpEvent } from '../shared/acp.ts'
 import type {
   Actor,
   Canvas,
@@ -622,6 +623,65 @@ export function getTasks(canvasId: string): AgentTask[] {
   return taskLog.get(canvasId) ?? []
 }
 
+/** One callback per resident sweep; snapshots stay in memory and use the existing room messages. */
+const harnessOwners = new WeakMap<object, symbol>()
+export function harnessProgress(canvasId: string, cardIds: string[], feedbackIds: string[]) {
+  const cards = getTasks(canvasId).filter((task) => cardIds.includes(task.id))
+  const feedback = feedbackIds.flatMap((id) => {
+    const item = findFeedback(id)
+    return item?.canvasId === canvasId ? [item] : []
+  })
+  const owner = Symbol('harness run')
+  for (const task of [...cards, ...feedback]) {
+    delete edit(task).acpProgress
+    harnessOwners.set(task, owner)
+  }
+  let lastBroadcast = 0
+  let pendingTimer: ReturnType<typeof setTimeout> | undefined
+  const flush = () => {
+    if (pendingTimer) {
+      clearTimeout(pendingTimer)
+      pendingTimer = undefined
+    }
+    lastBroadcast = Date.now()
+    for (const task of cards)
+      if (!task.endedAt && !task.failedAt && harnessOwners.get(task) === owner)
+        broadcast(canvasId, { type: 'task', task })
+    for (const item of feedback)
+      if (!item.completedAt && !item.failedAt && harnessOwners.get(item) === owner)
+        broadcast(canvasId, { type: 'feedback', feedback: item })
+  }
+  return (event: AcpEvent) => {
+    let updated = false
+    for (const task of cards)
+      if (!task.endedAt && !task.failedAt && harnessOwners.get(task) === owner) {
+        edit(task).acpProgress = applyAcpEvent(task.acpProgress, event)
+        updated = true
+      }
+    for (const item of feedback)
+      if (!item.completedAt && !item.failedAt && harnessOwners.get(item) === owner) {
+        edit(item).acpProgress = applyAcpEvent(item.acpProgress, event)
+        updated = true
+      }
+    if (!updated) {
+      if (pendingTimer) {
+        clearTimeout(pendingTimer)
+        pendingTimer = undefined
+      }
+      return
+    }
+    const elapsed = Date.now() - lastBroadcast
+    if (event.payload.kind === 'result' || elapsed >= 250) {
+      flush()
+      return
+    }
+    if (!pendingTimer) {
+      pendingTimer = setTimeout(flush, 250 - elapsed)
+      pendingTimer.unref()
+    }
+  }
+}
+
 /** Which canvas a task lives on — routes that take a bare task id resolve it
  *  here so the canvas access check can run before mutating. */
 export function taskCanvasId(taskId: string): string | undefined {
@@ -906,6 +966,7 @@ export function failTaskFeedback(feedbackId: string, reason: string): TaskFeedba
     if (!feedback) continue
     edit(feedback).failedAt = Date.now()
     feedback.failureReason = reason
+    delete feedback.acpProgress
     stored.saveFeedback(feedback)
     broadcast(canvasId, { type: 'feedback', feedback })
     return feedback
@@ -920,6 +981,7 @@ export function completeTaskFeedback(feedbackId: string): TaskFeedback | undefin
     edit(feedback).completedAt = Date.now()
     delete feedback.failedAt
     delete feedback.failureReason
+    delete feedback.acpProgress
     stored.saveFeedback(feedback)
     broadcast(canvasId, { type: 'feedback', feedback })
     /* addressed feedback is a settled design decision — capture it into Memory */
@@ -949,6 +1011,7 @@ export function retryTaskFeedback(feedbackId: string, by: string, byUserId?: str
     delete feedback.completedAt
     delete feedback.failedAt
     delete feedback.failureReason
+    delete feedback.acpProgress
     stored.saveFeedback(feedback)
     broadcast(canvasId, { type: 'feedback', feedback })
     logActivity(canvasId, resolveActor({ name: by, kind: 'user' }), 'retried agent feedback')
@@ -2095,6 +2158,7 @@ export function advanceCard(canvasId: string, cardId: string, by: Actor): AgentT
   delete card.claimedAt
   delete card.failedAt
   delete card.failureReason
+  delete card.acpProgress
   stored.saveTask(canvasId, card)
   broadcast(canvasId, { type: 'task', task: card })
   logActivity(canvasId, by, `handed “${card.status}” to ${roleName(pipeline[next], canvasRoster(canvasId))}`)
@@ -2106,6 +2170,7 @@ export function completeCard(canvasId: string, cardId: string): AgentTask | unde
   const card = (taskLog.get(canvasId) ?? []).find((t) => t.id === cardId && t.queuedBy)
   if (!card || card.endedAt) return card
   edit(card).endedAt = Date.now()
+  delete card.acpProgress
   stored.saveTask(canvasId, card)
   broadcast(canvasId, { type: 'task', task: card })
   emitEvent(canvasId, { type: 'task.completed', task: card })
@@ -2120,6 +2185,7 @@ export function failCard(canvasId: string, cardId: string, reason: string): Agen
   if (!card || card.endedAt || card.failedAt) return card
   edit(card).failedAt = Date.now()
   card.failureReason = reason
+  delete card.acpProgress
   stored.saveTask(canvasId, card)
   broadcast(canvasId, { type: 'task', task: card })
   emitEvent(canvasId, { type: 'task.failed', task: card, reason })
@@ -2152,6 +2218,7 @@ export function retryCard(canvasId: string, cardId: string, by: string, byUserId
   delete card.claimedAt
   delete card.failedAt
   delete card.failureReason
+  delete card.acpProgress
   stored.saveTask(canvasId, card)
   broadcast(canvasId, { type: 'task', task: card })
   logActivity(canvasId, resolveActor({ name: by, kind: 'user' }), `retried a card: “${card.status}”`)

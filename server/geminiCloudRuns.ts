@@ -1,8 +1,10 @@
-import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { Agent, fetch } from 'undici'
 import { GEMINI_CLOUD_TIMEOUT_MS, geminiCloudResultSchema, httpOrigin } from '../shared/geminiCloud.ts'
 import type { LocalHarnessRequest } from './localAgentRuns.ts'
+import { matchesSecret } from './secret.ts'
+export { matchesSecret }
 
 const workerSchema = z.object({ url: z.string().transform(httpOrigin), token: z.string().min(32) })
 export type GeminiCloudWorker = z.infer<typeof workerSchema>
@@ -29,12 +31,6 @@ export function geminiCloudWorkerFor(userId: string): GeminiCloudWorker | undefi
     // Parsing errors can contain the supplied value, including worker secrets.
     throw new Error('Invalid DOOP_GEMINI_CLOUD_WORKERS configuration')
   }
-}
-
-export function matchesSecret(actual: string, expected: string): boolean {
-  const a = Buffer.from(actual)
-  const b = Buffer.from(expected)
-  return a.length === b.length && timingSafeEqual(a, b)
 }
 
 interface Run {

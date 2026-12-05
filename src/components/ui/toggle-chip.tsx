@@ -48,6 +48,28 @@ function ToggleChipGroup({
   )
 }
 
+/** A row of chips where one or more may be chosen. Arrow keys move between them. */
+function ToggleChipMultiGroup({
+  className,
+  value,
+  onValueChange,
+  ...props
+}: Omit<React.ComponentProps<typeof ToggleGroupPrimitive.Root>, 'type' | 'value' | 'defaultValue' | 'onValueChange'> & {
+  value: string[]
+  onValueChange: (value: string[]) => void
+}) {
+  return (
+    <ToggleGroupPrimitive.Root
+      type="multiple"
+      data-slot="toggle-chip-group"
+      value={value}
+      onValueChange={onValueChange}
+      className={cn('flex flex-wrap gap-[9px]', className)}
+      {...props}
+    />
+  )
+}
+
 /** One chip inside a ToggleChipGroup. */
 function ToggleChipItem({
   className,
@@ -76,4 +98,4 @@ function ToggleChip({
   return <span data-slot="toggle-chip" className={cn(toggleChipVariants({ state, className }))} {...props} />
 }
 
-export { ToggleChip, ToggleChipGroup, ToggleChipItem, toggleChipVariants }
+export { ToggleChip, ToggleChipGroup, ToggleChipItem, ToggleChipMultiGroup, toggleChipVariants }

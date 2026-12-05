@@ -16,6 +16,18 @@ services:
       # optional — see .env.example for everything else (SMTP, ANTHROPIC_API_KEY, …)
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       CONTEXT_DEV_API_KEY: ${CONTEXT_DEV_API_KEY:-}
+      # 0 = require each user's own model account, >0 = per-user task allowance on the instance model, -1 = unlimited
+      RESIDENT_TASK_LIMIT: ${RESIDENT_TASK_LIMIT:-0}
+      # opt-in isolated ACP workers — start with `docker compose --profile acp up -d` (or a single worker profile)
+      # and set matching DOOP_*_WORKER_URL / DOOP_*_WORKER_TOKEN (see docs/antigravity-worker.md)
+      DOOP_ANTIGRAVITY_WORKER_URL: ${DOOP_ANTIGRAVITY_WORKER_URL:-}
+      DOOP_ANTIGRAVITY_WORKER_TOKEN: ${DOOP_ANTIGRAVITY_WORKER_TOKEN:-}
+      DOOP_CLAUDE_ACP_WORKER_URL: ${DOOP_CLAUDE_ACP_WORKER_URL:-}
+      DOOP_CLAUDE_ACP_WORKER_TOKEN: ${DOOP_CLAUDE_ACP_WORKER_TOKEN:-}
+      DOOP_CODEX_ACP_WORKER_URL: ${DOOP_CODEX_ACP_WORKER_URL:-}
+      DOOP_CODEX_ACP_WORKER_TOKEN: ${DOOP_CODEX_ACP_WORKER_TOKEN:-}
+      DOOP_MISTRAL_ACP_WORKER_URL: ${DOOP_MISTRAL_ACP_WORKER_URL:-}
+      DOOP_MISTRAL_ACP_WORKER_TOKEN: ${DOOP_MISTRAL_ACP_WORKER_TOKEN:-}
       SMTP_HOST: ${SMTP_HOST:-}
       SMTP_PORT: ${SMTP_PORT:-}
       SMTP_USER: ${SMTP_USER:-}
@@ -30,6 +42,90 @@ services:
     restart: unless-stopped
     # longer than the server's shutdown limit (SHUTDOWN_LIMIT_MS, 15 s), so it can write what it has waiting
     stop_grace_period: 20s
+
+  antigravity:
+    profiles: [acp, antigravity]
+    build:
+      context: .
+      dockerfile: workers/antigravity/Dockerfile
+    init: true
+    environment:
+      ACP_RUNTIME: antigravity
+      ACP_WORKER_TOKEN: ${DOOP_ANTIGRAVITY_WORKER_TOKEN:-}
+      ACP_MAX_CONCURRENT: ${ANTIGRAVITY_MAX_CONCURRENT:-4}
+      DOOP_ORIGIN: http://doop:4400
+      PORT: 4402
+    volumes:
+      - doop-antigravity:/home/node
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    restart: unless-stopped
+
+  claude-acp:
+    profiles: [acp, claude-acp]
+    build:
+      context: .
+      dockerfile: workers/claude/Dockerfile
+    init: true
+    environment:
+      ACP_RUNTIME: claude-acp
+      ACP_WORKER_TOKEN: ${DOOP_CLAUDE_ACP_WORKER_TOKEN:-}
+      ACP_MAX_CONCURRENT: ${CLAUDE_ACP_MAX_CONCURRENT:-4}
+      DOOP_ORIGIN: http://doop:4400
+      PORT: 4403
+    volumes:
+      - doop-claude-acp:/home/node
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    restart: unless-stopped
+
+  codex-acp:
+    profiles: [acp, codex-acp]
+    build:
+      context: .
+      dockerfile: workers/codex/Dockerfile
+    init: true
+    environment:
+      ACP_RUNTIME: codex-acp
+      ACP_WORKER_TOKEN: ${DOOP_CODEX_ACP_WORKER_TOKEN:-}
+      ACP_MAX_CONCURRENT: ${CODEX_ACP_MAX_CONCURRENT:-4}
+      DOOP_ORIGIN: http://doop:4400
+      PORT: 4404
+    volumes:
+      - doop-codex-acp:/home/node
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    restart: unless-stopped
+
+  mistral-acp:
+    profiles: [acp, mistral-acp]
+    build:
+      context: .
+      dockerfile: workers/mistral/Dockerfile
+    init: true
+    environment:
+      ACP_RUNTIME: mistral-acp
+      ACP_WORKER_TOKEN: ${DOOP_MISTRAL_ACP_WORKER_TOKEN:-}
+      ACP_MAX_CONCURRENT: ${MISTRAL_ACP_MAX_CONCURRENT:-4}
+      DOOP_ORIGIN: http://doop:4400
+      PORT: 4405
+    volumes:
+      - doop-mistral-acp:/home/node
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    restart: unless-stopped
 
   db:
     image: postgres:16-alpine
@@ -48,3 +144,7 @@ services:
 
 volumes:
   doop-pg:
+  doop-antigravity:
+  doop-claude-acp:
+  doop-codex-acp:
+  doop-mistral-acp:

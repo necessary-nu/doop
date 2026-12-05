@@ -12,3 +12,8 @@ lists every file in this folder.
 - [integration-packages.md](integration-packages.md) - Six phases, test-first, around one fixture
   package: loading on the server, loading in the browser, lifecycle hooks with the built-ins moved
   onto them, room data and UI slots, the frame pipeline, the types package and docs.
+
+## Implemented
+
+- [antigravity-acp.md](antigravity-acp.md) - Hosted Antigravity ACP integration completed in its
+  worktree; implementation evidence, real-account acceptance, regression exceptions and rollout notes.

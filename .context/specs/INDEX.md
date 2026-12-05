@@ -6,6 +6,9 @@ lists every file in this folder.
 
 ## Active
 
+- [antigravity-acp.md](antigravity-acp.md) - Antigravity ACP backend for the built-in Doop Agent:
+  hosted worker, runner selection, run-scoped MCP tools, progress, permissions and lifecycle;
+  implemented boundary and verified hosted acceptance, with remaining validation limits.
 - [skills.md](skills.md) - Team skills: named markdown instructions a workspace or person writes
   once, invoked by `/handle` in a request and added to the resident agent's system prompt for that
   run; storage, `/api/skills`, the settings card. Issue #380.

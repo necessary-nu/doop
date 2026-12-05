@@ -2,6 +2,11 @@ import type { Catalog } from '..'
 
 export const settings: Catalog['settings'] = {
   sectionLabel: 'Configurações',
+  adminHint: 'Procurando configurações para toda a instância?',
+  adminHintLink: 'Abrir Admin',
+  adminAgentHint:
+    'Estas conexões valem apenas para a sua conta. Procurando as configurações do Doop Agent para toda a instância?',
+  adminAgentHintLink: 'Abrir Admin → Doop Agent',
   backToCanvases: 'Voltar aos canvases',
   backToCanvas: 'Voltar ao canvas',
   canvases: 'Canvases',
@@ -30,6 +35,7 @@ export const settings: Catalog['settings'] = {
 
   freeTasksLeftLabel: 'Tarefas gratuitas restantes do Doop Agent',
   meterGeminiCloud: 'Piloto do Gemini na nuvem selecionado — conexão gerenciada pelo seu operador.',
+  meterUnlimited: 'Tarefas ilimitadas do Doop Agent nesta instância.',
   meterNoFreeTasks: 'Este servidor não oferece tarefas gratuitas — conecte uma conta para usar o Doop Agent.',
   meterUsedUp: 'Suas tarefas gratuitas acabaram.',
   meterLeft: {

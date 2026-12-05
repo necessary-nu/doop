@@ -1,6 +1,10 @@
 /** The Doop Agent pane of /settings: model accounts, Claude on the desktop,
  *  and the image model. Provider and model names stay untranslated. */
 export const models = {
+  antigravityTool: 'Tool',
+  antigravityCompleted: 'Completed',
+  antigravityFailed: 'Failed',
+  antigravityWorking: 'Working',
   /* shared by every plan row */
   /* a connected account switched off: kept, but out of use */
   off: 'Off',
@@ -271,4 +275,31 @@ export const models = {
   customTestPassed: '{model} answered with a tool call. Ready to use.',
   customSave: 'Save',
   customAdd: 'Add provider',
+
+  /* connection method chips */
+  methodAcp: 'ACP',
+  methodOauth: 'OAuth',
+  methodApiKey: 'API key',
+  methodLocalCli: 'Local CLI',
+  methodCustom: 'Custom',
+
+  /* hosted ACP runtimes (Antigravity, Claude Code, Codex, Mistral Vibe) */
+  antigravityName: 'Antigravity',
+  antigravityShort: 'Your Google account — hosted on this server',
+  claudeAcpName: 'Claude Code',
+  claudeAcpShort: 'Your Claude subscription — hosted on this server',
+  codexAcpName: 'Codex',
+  codexAcpShort: 'Your ChatGPT / Codex account — hosted on this server',
+  mistralAcpName: 'Mistral Vibe',
+  mistralAcpShort: 'Your Mistral account — hosted on this server',
+  acpWaitingBrowser: 'Waiting for you to finish signing in in your browser…',
+  acpDeviceCodeStep: 'Enter this one-time code when prompted:',
+  acpOffline: 'Worker offline',
+  acpRefreshModels: 'Refresh models',
+  acpReconnect: 'Reconnect',
+  acpSignInStep1: '1. Open this sign-in link in your browser and authorize {name}:',
+  acpSignInOpenLink: 'Open {name} sign-in',
+  acpSignInStep2: 'Paste the authorization code or redirect URL below:',
+  acpSignInPlaceholder: 'Paste authorization code or redirect URL…',
+  acpSignInFinish: 'Finish connecting',
 } as const

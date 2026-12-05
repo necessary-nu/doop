@@ -2,7 +2,7 @@ import { AppIcon } from './ui/brand-mark'
 import { LocalClaudeRow } from './LocalClaude'
 import { CliAgentRow, useCliAgentConnected } from './CliAgentRow'
 import { isDesktopShell } from '../lib/shell'
-import { Fragment, useCallback, useEffect, useState } from 'react'
+import { Fragment, useCallback, useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { api } from '../lib/api'
 import type { AgentModelCatalog, AgentModelOption, DeviceFlow, ModelAccountKind, ModelAccounts } from '../lib/api'
@@ -23,6 +23,15 @@ import { IMAGE_MODELS, isReasoningEffort, reasoningEffortOptions, type Reasoning
 import { Badge } from './ui/badge'
 import { t as translate, useT, type PlainMessageKey } from '../lib/i18n'
 import { cn } from '@/lib/utils'
+
+import { AcpConnectionRow } from './AcpConnectionRow'
+import {
+  ACP_RUNTIMES,
+  ACP_RUNTIME_LABELS,
+  isAcpRuntime,
+  type AcpConnectionView,
+  type AcpRuntimeId,
+} from '../../shared/acp'
 
 /**
  * "Keep the Doop Agent running on my own subscription."
@@ -196,6 +205,8 @@ const rowBtn = 'max-md:justify-center'
 /** One provider: a row of the table once connected, a card to connect before. */
 interface Entry {
   connected: boolean
+  sortName: string
+  pinBottom?: boolean
   node: ReactNode
 }
 
@@ -205,6 +216,50 @@ export function ModelAccountPanel({ onChange }: { onChange?: () => void }) {
   const { view, refresh, set } = useModelAccounts()
   const localState = useLocalAgent()
   const openCodeConnected = useCliAgentConnected('opencode')
+  const [acp, setAcp] = useState<Partial<Record<AcpRuntimeId, AcpConnectionView>>>({})
+  const acpRefreshInFlightRef = useRef(false)
+  const refreshAcp = useCallback(async () => {
+    if (typeof api.acp !== 'function' || acpRefreshInFlightRef.current) return
+    acpRefreshInFlightRef.current = true
+    try {
+      setAcp(await api.acp())
+    } catch {
+      // Keep the last known ACP views on transient status fetch errors.
+    } finally {
+      acpRefreshInFlightRef.current = false
+    }
+  }, [])
+  useEffect(() => {
+    if (typeof api.acp !== 'function') return
+    api
+      .acp()
+      .then(setAcp)
+      .catch(() => {})
+    const onFocus = () => {
+      void refreshAcp()
+    }
+    window.addEventListener('focus', onFocus)
+    return () => window.removeEventListener('focus', onFocus)
+  }, [refreshAcp])
+  const anyAcpOffline = ACP_RUNTIMES.some((id) => acp[id]?.configured && !acp[id]?.online)
+  useEffect(() => {
+    if (!anyAcpOffline) return
+    let cancelled = false
+    let timer: number | undefined
+    const schedule = () => {
+      if (cancelled) return
+      timer = window.setTimeout(() => {
+        void refreshAcp().finally(() => {
+          if (!cancelled) schedule()
+        })
+      }, 5000)
+    }
+    schedule()
+    return () => {
+      cancelled = true
+      if (timer !== undefined) window.clearTimeout(timer)
+    }
+  }, [anyAcpOffline, refreshAcp])
   const [showKey, setShowKey] = useState<false | Exclude<ModelAccountKind, 'chatgpt'>>(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -440,7 +495,7 @@ export function ModelAccountPanel({ onChange }: { onChange?: () => void }) {
     )
   const makeDefault = (provider: RunnerProvider) =>
     act(
-      isLocalProvider(provider) ? null : provider,
+      isLocalProvider(provider) || isAcpRuntime(provider) ? null : provider,
       () => api.setDefaultRunner(provider),
       () => posthog.capture('agent_default_changed', { provider }),
     )
@@ -551,11 +606,13 @@ export function ModelAccountPanel({ onChange }: { onChange?: () => void }) {
     if (!account) {
       return {
         connected: false,
+        sortName: cfg.title,
         node: (
           <AvailableRow
             key={cfg.kind}
             mark={cfg.mark}
             name={cfg.title}
+            tag={<Badge>{t('models.methodApiKey')}</Badge>}
             sub={cfg.short}
             action={
               entering ? (
@@ -583,11 +640,13 @@ export function ModelAccountPanel({ onChange }: { onChange?: () => void }) {
     }
     return {
       connected: true,
+      sortName: cfg.title,
       node: (
         <Fragment key={cfg.kind}>
           <ConnectionRow
             mark={cfg.mark}
             name={cfg.title}
+            tag={<Badge>{t('models.methodApiKey')}</Badge>}
             sub={catalogError ?? subFor(cfg.kind, cfg.short)}
             state={account.enabled ? 'on' : 'off'}
             isDefault={view.default === cfg.kind}
@@ -745,6 +804,7 @@ export function ModelAccountPanel({ onChange }: { onChange?: () => void }) {
     return [
       {
         connected: true,
+        sortName: name,
         node: (
           <ConnectionRow
             key={kind}
@@ -755,7 +815,7 @@ export function ModelAccountPanel({ onChange }: { onChange?: () => void }) {
             isDefault={view.default === kind}
             busy={busy}
             model={imageOnly ? null : modelCell(kind, name)}
-            {...(imageOnly ? { tag: <Badge>{t('models.customImagesBadge')}</Badge> } : {})}
+            tag={<Badge>{imageOnly ? t('models.customImagesBadge') : t('models.methodCustom')}</Badge>}
             onToggle={(on) => void toggle(kind, on)}
             {...(imageOnly ? { canBeDefault: false } : { onMakeDefault: () => void makeDefault(kind) })}
             onDisconnect={() => void remove(kind)}
@@ -787,11 +847,13 @@ export function ModelAccountPanel({ onChange }: { onChange?: () => void }) {
       chatgpt
         ? {
             connected: true,
+            sortName: t('models.chatgptName'),
             node: (
               <ConnectionRow
                 key="chatgpt"
                 mark={<AppIcon brand="openai" />}
                 name={t('models.chatgptName')}
+                tag={<Badge>{t('models.methodOauth')}</Badge>}
                 sub={
                   chatgpt.signedOut ? (
                     <span className="text-accent-ink">{t('models.chatgptSignedOut')}</span>
@@ -831,11 +893,13 @@ export function ModelAccountPanel({ onChange }: { onChange?: () => void }) {
           }
         : {
             connected: false,
+            sortName: t('models.chatgptName'),
             node: (
               <AvailableRow
                 key="chatgpt"
                 mark={<AppIcon brand="openai" />}
                 name={t('models.chatgptName')}
+                tag={<Badge>{t('models.methodOauth')}</Badge>}
                 sub={t('models.chatgptShort')}
                 action={
                   signingIn ? (
@@ -938,11 +1002,13 @@ export function ModelAccountPanel({ onChange }: { onChange?: () => void }) {
       lechat
         ? {
             connected: true,
+            sortName: t('models.mistralSubName'),
             node: (
               <ConnectionRow
                 key="mistral-sub"
                 mark={<AppIcon brand="mistral" />}
                 name={t('models.mistralSubName')}
+                tag={<Badge>{t('models.methodOauth')}</Badge>}
                 sub={
                   lechat.signedOut ? (
                     <span className="text-accent-ink">{t('models.mistralSubSignedOut')}</span>
@@ -981,11 +1047,13 @@ export function ModelAccountPanel({ onChange }: { onChange?: () => void }) {
           }
         : {
             connected: false,
+            sortName: t('models.mistralSubName'),
             node: (
               <AvailableRow
                 key="mistral-sub"
                 mark={<AppIcon brand="mistral" />}
                 name={t('models.mistralSubName')}
+                tag={<Badge>{t('models.methodOauth')}</Badge>}
                 sub={t('models.mistralSubShort')}
                 action={
                   mSigningIn ? (
@@ -1011,6 +1079,39 @@ export function ModelAccountPanel({ onChange }: { onChange?: () => void }) {
             ),
           },
     )
+  }
+  for (const runtime of ACP_RUNTIMES) {
+    const runtimeView = acp[runtime]
+    const flag =
+      runtime === 'antigravity'
+        ? view.antigravityEnabled
+        : runtime === 'claude-acp'
+          ? view.claudeAcpEnabled
+          : runtime === 'codex-acp'
+            ? view.codexAcpEnabled
+            : view.mistralAcpEnabled
+    const configured = Boolean(flag || runtimeView?.configured || runtimeView?.catalog)
+    if (!configured) continue
+    entries.push({
+      connected: !!runtimeView?.catalog,
+      sortName: ACP_RUNTIME_LABELS[runtime],
+      node: (
+        <AcpConnectionRow
+          key={runtime}
+          runtime={runtime}
+          view={runtimeView}
+          isDefault={view.default === runtime}
+          onMakeDefault={() => void makeDefault(runtime)}
+          onCheckStatus={refreshAcp}
+          onChanged={(next) => {
+            setAcp((current) => ({ ...current, [runtime]: next }))
+            refresh()
+            onChange?.()
+            useStore.getState().allowanceChanged()
+          }}
+        />
+      ),
+    })
   }
   entries.push(
     keyRow({
@@ -1064,9 +1165,14 @@ export function ModelAccountPanel({ onChange }: { onChange?: () => void }) {
     }),
     /* the Plan's row decides for itself whether it is a row or a card; the
        pane only needs to know which part it belongs in */
-    { connected: planConnected, node: <LocalClaudeRow key="claude-local" {...planRowProps} /> },
+    {
+      connected: planConnected,
+      sortName: t('models.claudePlan'),
+      node: <LocalClaudeRow key="claude-local" {...planRowProps} />,
+    },
     {
       connected: openCodeConnected,
+      sortName: 'OpenCode',
       node: (
         <CliAgentRow
           key="opencode-local"
@@ -1091,11 +1197,14 @@ export function ModelAccountPanel({ onChange }: { onChange?: () => void }) {
   if (view.customProviders !== false) {
     entries.push({
       connected: false,
+      sortName: t('models.customRowTitle'),
+      pinBottom: true,
       node: (
         <AvailableRow
           key="custom-provider"
           mark={<AppIcon brand="headless" />}
           name={t('models.customRowTitle')}
+          tag={<Badge>{t('models.methodCustom')}</Badge>}
           sub={t('models.customRowShort')}
           action={
             <Button size="sm" onClick={() => setCustomForm('new')} disabled={busy}>
@@ -1106,8 +1215,11 @@ export function ModelAccountPanel({ onChange }: { onChange?: () => void }) {
       ),
     })
   }
-  const connected = entries.filter((entry) => entry.connected)
-  const unconnected = entries.filter((entry) => !entry.connected)
+  const byName = (a: Entry, b: Entry) =>
+    Number(!!a.pinBottom) - Number(!!b.pinBottom) ||
+    a.sortName.localeCompare(b.sortName, undefined, { sensitivity: 'base' })
+  const connected = entries.filter((entry) => entry.connected).sort(byName)
+  const unconnected = entries.filter((entry) => !entry.connected).sort(byName)
 
   return (
     <div className="mt-4 flex flex-col gap-7 sm:mt-5">

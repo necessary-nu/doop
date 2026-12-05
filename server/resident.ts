@@ -628,7 +628,7 @@ async function runAgent(canvasId: string, agentName: string, stalled: Set<string
      can still reach this point without a payable account — queued before the
      account was disconnected, or before metering tightened — and it must
      fail visibly with a fix, not crash on a key that was never meant to pay. */
-  if (!model.userId && RESIDENT_TASK_LIMIT <= 0) {
+  if (!model.userId && RESIDENT_TASK_LIMIT === 0) {
     const reason =
       'The Doop Agent needs a connected account — connect your ChatGPT subscription or an OpenAI, OpenRouter, Gemini, DeepSeek, Kimi or Claude API key in Settings, then retry.'
     for (const f of actions.takeResidentFeedbackFor(canvasId, role.name, payer, runnerFilter))
@@ -993,6 +993,11 @@ async function runAgent(canvasId: string, agentName: string, stalled: Set<string
       if (model.runHarness) {
         const result = await model.runHarness({
           canvasId,
+          onProgress: actions.harnessProgress(
+            canvasId,
+            cards.map((card) => card.id),
+            claimed.map((feedback) => feedback.id),
+          ),
           prompt: kickoff,
           system: [
             systemFor(promptRole, roster),

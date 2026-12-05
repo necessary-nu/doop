@@ -7,6 +7,8 @@ import { residentUsage } from './db/schema.ts'
 import { oauthAccessToken, oauthClient } from './db/auth-schema.ts'
 import type { AccountKind } from './modelAccounts.ts'
 import type { LocalProvider } from '../shared/localAgent.ts'
+import { isAcpRuntime, type AcpRuntimeId } from '../shared/acp.ts'
+import type { RunnerPick } from '../shared/agentRunner.ts'
 
 /**
  * Free-tier metering for the resident design team. Anything that triggers
@@ -22,8 +24,9 @@ import type { LocalProvider } from '../shared/localAgent.ts'
  * unlimited runs on the server's key.
  *
  * The default is 0: the Doop Agent runs on an account the user connects, from
- * the first task. Self-hosters footing their own model bill can grant an
- * allowance via RESIDENT_TASK_LIMIT.
+ * the first task. Self-hosters footing their own model bill can grant a
+ * per-user allowance via RESIDENT_TASK_LIMIT (> 0), or set -1 for unlimited
+ * instance-tier tasks.
  */
 
 export const RESIDENT_TASK_LIMIT = env.RESIDENT_TASK_LIMIT
@@ -36,7 +39,7 @@ export interface Allowance {
   /** the user connected a model account the Doop Agent can run on */
   byoModel: boolean
   /** which kind, for the UI copy */
-  byoKind?: AccountKind | LocalProvider | 'gemini-cloud'
+  byoKind?: AccountKind | LocalProvider | 'gemini-cloud' | AcpRuntimeId
   /** the default account's email, so the UI can name what is connected */
   byoEmail?: string
   /** a custom provider's name, which no label table knows */
@@ -88,6 +91,7 @@ export async function getAllowance(userId: string): Promise<Allowance> {
     readConnections(userId).catch((): Connections => ({
       plan: { enabled: false, model: 'default' },
       accounts: [],
+      acp: [],
       default: undefined,
     })),
   ])
@@ -114,11 +118,27 @@ export async function getAllowance(userId: string): Promise<Allowance> {
 }
 
 /** Spend one resident task. ok:false = the free tier is used up and the user
- *  has no model account for the Doop Agent to run on. */
-export async function consumeResidentTask(userId: string): Promise<Allowance & { ok: boolean }> {
+ *  has no model account for the Doop Agent to run on. An explicit composer pick
+ *  targeting an instance-wide ACP runtime still meters under RESIDENT_TASK_LIMIT
+ *  even when the user also has a personal connection. */
+export async function consumeResidentTask(
+  userId: string,
+  pick?: RunnerPick,
+): Promise<Allowance & { ok: boolean; charged?: boolean }> {
   const current = await getAllowance(userId)
-  if (current.byoModel) return { ...current, ok: true }
-  if (current.used >= current.limit) return { ...current, ok: false }
+  let forcesInstanceMeter = false
+  if (current.byoModel && pick && isAcpRuntime(pick.provider)) {
+    const connections = await readConnections(userId).catch((): Connections => ({
+      plan: { enabled: false, model: 'default' },
+      accounts: [],
+      acp: [],
+      default: undefined,
+    }))
+    if (!connections.acp.includes(pick.provider)) forcesInstanceMeter = true
+  }
+  if (current.byoModel && !forcesInstanceMeter) return { ...current, ok: true, charged: false }
+  if (current.limit < 0) return { ...current, ok: true, charged: false }
+  if (current.used >= current.limit) return { ...current, ok: false, charged: false }
   /* guarded upsert: concurrent requests can never push `used` past the limit */
   const rows = await db
     .insert(residentUsage)
@@ -130,15 +150,18 @@ export async function consumeResidentTask(userId: string): Promise<Allowance & {
     })
     .returning({ used: residentUsage.used })
   const applied = rows[0]
-  if (!applied) return { ...current, used: current.limit, ok: false }
-  return { ...current, used: applied.used, ok: true }
+  if (!applied) return { ...current, used: current.limit, ok: false, charged: false }
+  return { ...current, used: applied.used, ok: true, charged: true }
 }
 
 /** Give back a task that was spent but never turned into work — the thread
  *  closed or its frame vanished between metering and the write. Only a
  *  metered spend (not a byo-model pass) is returned, never below zero. */
-export async function refundResidentTask(gate: Allowance & { ok: boolean }, userId: string): Promise<void> {
-  if (!gate.ok || gate.byoModel) return
+export async function refundResidentTask(
+  gate: Allowance & { ok: boolean; charged?: boolean },
+  userId: string,
+): Promise<void> {
+  if (!gate.ok || gate.charged === false || (gate.charged === undefined && gate.byoModel)) return
   await db
     .update(residentUsage)
     .set({ used: sql`greatest(${residentUsage.used} - 1, 0)`, updatedAt: Date.now() })

@@ -50,6 +50,17 @@ import {
   runChatCompletionsTurn,
   type ChatCompletionsConfig,
 } from './chatCompletionsAgent.ts'
+import { ACP_INSTANCE_OWNER, acpHostFor } from './acpHost.ts'
+import {
+  acpAuthorized,
+  clampInstanceAcpPick,
+  getAcpConnection,
+  listAcpConnectionsForOwner,
+  resolveInstanceAcpDefault,
+} from './acpConnections.ts'
+import { acpRuns } from './acpRuns.ts'
+import { ACP_RUNTIME_LABELS, isAcpRuntime, type AcpRuntimeId } from '../shared/acp.ts'
+
 /* the server tier's Mistral run is the same Chat Completions transport the
    mistral-key account uses, on the server's own key */
 
@@ -73,7 +84,7 @@ import {
  */
 
 export type ServerProvider = 'anthropic' | 'azure' | 'mistral'
-type Provider = ServerProvider | AccountKind | 'claude-local' | CliAgentProvider | 'gemini-cloud'
+type Provider = ServerProvider | AccountKind | 'claude-local' | CliAgentProvider | 'gemini-cloud' | AcpRuntimeId
 
 export interface AgentTurnRequest {
   /** ordered system blocks; `cache` marks an Anthropic cache breakpoint */
@@ -569,16 +580,24 @@ export async function pickModel(payerId?: string, pick?: RunnerPick): Promise<Ag
   }
   const connections = await readConnections(payerId).catch((err): Connections => {
     console.error('[doop-agent] could not read the connected model accounts', err)
-    return { plan: { enabled: false, model: 'default' }, accounts: [], default: undefined }
+    return { plan: { enabled: false, model: 'default' }, accounts: [], acp: [], default: undefined }
   })
-  const picked =
+  const pickedPersonal =
     pick &&
     (localAgentKindOf(pick.provider)
       ? localProviderOn(connections, pick.provider)
-      : usableAccount(connections, pick.provider))
-  const provider = picked ? pick.provider : connections.default
+      : isAcpRuntime(pick.provider)
+        ? connections.acp.includes(pick.provider)
+        : usableAccount(connections, pick.provider))
+  // An explicit composer pick for an enabled instance-wide ACP runtime (when the user
+  // has no personal connection for that runtime) runs on the instance tier under admin policy.
+  if (pick && !pickedPersonal && isAcpRuntime(pick.provider)) {
+    const instancePick = await acpModel(pick.provider, ACP_INSTANCE_OWNER, payerId, pick)
+    if (instancePick) return instancePick
+  }
+  const provider = pickedPersonal ? pick.provider : connections.default
   /* the pick's model and effort apply only to the connection it named */
-  const own = picked ? pick : undefined
+  const own = pickedPersonal ? pick : undefined
   if (provider === 'claude-local') {
     /* the Plan never hands its work to another connection while the desktop is away */
     if (!localAgentRuns.online(payerId)) return null
@@ -618,12 +637,138 @@ export async function pickModel(payerId?: string, pick?: RunnerPick): Promise<Ag
         ),
     }
   }
+  if (isAcpRuntime(provider)) {
+    const model = await acpModel(provider, payerId, payerId, own)
+    if (model) return model
+  }
   const account = usableAccount(connections, provider)
   if (account) {
     if (account.kind === 'mistral-sub') await lechatMenu(account)
     return byoModel(accountWithPick(account, own))
   }
-  return serverTiers[serverProvider()]()
+  return (await acpServerTier(payerId)) ?? serverTiers[serverProvider()]()
+}
+
+/** Whether any instance-wide ACP worker is configured, signed in, and enabled. */
+export async function isAcpServerTierActive(): Promise<boolean> {
+  try {
+    const rows = await listAcpConnectionsForOwner(ACP_INSTANCE_OWNER)
+    for (const row of rows) {
+      if (!row.enabled || !isAcpRuntime(row.runtime)) continue
+      if (row.catalog && clampInstanceAcpPick(row).blocked) continue
+      const host = acpHostFor(row.runtime)
+      if (host && row.hostBinding === host.binding) return true
+    }
+    return false
+  } catch {
+    return false
+  }
+}
+
+/** Instance-wide ACP server tier — resolves the admin's default (or first enabled runtime). */
+async function acpServerTier(requesterId: string): Promise<AgentModel | null> {
+  const rows = await listAcpConnectionsForOwner(ACP_INSTANCE_OWNER).catch(() => [])
+  const enabled: AcpRuntimeId[] = []
+  for (const row of rows) {
+    if (!row.enabled || !isAcpRuntime(row.runtime)) continue
+    if (row.catalog && clampInstanceAcpPick(row).blocked) continue
+    try {
+      if (acpHostFor(row.runtime)?.binding === row.hostBinding) enabled.push(row.runtime)
+    } catch {
+      /* misconfigured worker is skipped */
+    }
+  }
+  if (!enabled.length) return null
+  const chosen = (await resolveInstanceAcpDefault(enabled).catch(() => undefined)) ?? enabled[0]
+  return chosen ? acpModel(chosen, ACP_INSTANCE_OWNER, requesterId) : null
+}
+
+/**
+ * Hosted ACP runtime model — either a user's personal BYO connection (`ownerId === requesterId`,
+ * sets `userId` so free-task metering does not apply) or the instance-wide server tier
+ * (`ownerId === ACP_INSTANCE_OWNER`, omits `userId` so it obeys `RESIDENT_TASK_LIMIT` and
+ * strictly enforces the admin's allowed models and maximum thinking level).
+ */
+async function acpModel(
+  runtime: AcpRuntimeId,
+  ownerId: string,
+  requesterId: string,
+  pick?: RunnerPick,
+): Promise<AgentModel | null> {
+  let host
+  try {
+    host = acpHostFor(runtime)
+  } catch {
+    return null
+  }
+  if (!host) return null
+  const row = await getAcpConnection(runtime, ownerId).catch(() => undefined)
+  if (!row?.enabled || row.hostBinding !== host.binding) return null
+  const runtimeLabel = ACP_RUNTIME_LABELS[runtime]
+  const isInstance = ownerId === ACP_INSTANCE_OWNER
+  const clamped = isInstance && row.catalog ? clampInstanceAcpPick(row, pick) : undefined
+  if (clamped?.blocked) return null
+  const selectedModel = clamped ? clamped.model : (pick?.model ?? row.model ?? undefined)
+  const selectedEffort = clamped ? clamped.effort : (pick?.effort ?? row.effort ?? undefined)
+  const label = isInstance
+    ? selectedModel
+      ? `Doop (${selectedModel})`
+      : `Doop (${runtimeLabel})`
+    : selectedModel
+      ? `${runtimeLabel} (${selectedModel}${selectedEffort ? `, ${selectedEffort}` : ''})`
+      : runtimeLabel
+  return {
+    provider: runtime,
+    label,
+    ...(isInstance ? {} : { userId: requesterId }),
+    vision: true,
+    run: () =>
+      Promise.reject(
+        new Error(`${runtimeLabel} supports canvas tasks only. Connect an API provider for repository imports.`),
+      ),
+    runHarness: async (request) => {
+      const current = await getAcpConnection(runtime, ownerId)
+      const currentHost = acpHostFor(runtime)
+      if (!current?.enabled || !currentHost || current.hostBinding !== currentHost.binding)
+        return {
+          success: false,
+          fromDoop: true,
+          text: isInstance
+            ? `${runtimeLabel} is disconnected or unavailable. Check it in Admin.`
+            : `${runtimeLabel} is disconnected or unavailable. Check it in Settings.`,
+        }
+      const [{ canEditCanvas }, { store }, { isBanned }] = await Promise.all([
+        import('./access.ts'),
+        import('./store.ts'),
+        import('./auth.ts'),
+      ])
+      const authorized = async () => {
+        if (!(await acpAuthorized(runtime, ownerId, current.generation, currentHost.binding))) return false
+        const canvas = await store.load(request.canvasId)
+        return !!canvas && canEditCanvas(requesterId, canvas) && !(await isBanned(requesterId))
+      }
+      const effective = isInstance && current.catalog ? clampInstanceAcpPick(current, pick) : undefined
+      if (effective?.blocked)
+        return {
+          success: false,
+          fromDoop: true,
+          text: `${runtimeLabel} has no currently available models matching the instance policy. Ask an admin to review its settings.`,
+        }
+      return acpRuns.start(
+        runtime,
+        ownerId,
+        requesterId,
+        currentHost,
+        current.generation,
+        {
+          model: effective ? effective.model : (pick?.model ?? current.model ?? undefined),
+          effort: effective ? effective.effort : (pick?.effort ?? current.effort ?? undefined),
+        },
+        request,
+        authorized,
+      )
+    },
+  }
 }
 
 /* ---------------------------------------------------------------- */

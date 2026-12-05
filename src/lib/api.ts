@@ -54,6 +54,8 @@ import type {
   WireComponentDef,
 } from '../../shared/components'
 
+import type { AcpConnectionView, AcpLoginCompleteResult, AcpLoginStart, AcpRuntimeId } from '../../shared/acp'
+
 /** What the server says about a component beyond the definition itself. */
 export interface ComponentInfo {
   id: string
@@ -298,7 +300,7 @@ export interface Allowance {
   connected: boolean
   /** connected a model account the Doop Agent itself can run on */
   byoModel: boolean
-  byoKind?: ModelAccountKind | LocalProvider | 'gemini-cloud'
+  byoKind?: ModelAccountKind | LocalProvider | 'gemini-cloud' | AcpRuntimeId
   byoEmail?: string
   /** a custom provider's name, when that is the default */
   byoName?: string
@@ -390,6 +392,14 @@ export interface ModelAccounts {
   chatgptEnabled: boolean
   /** false when the server has no MISTRAL_OAUTH_CLIENT_ID configured */
   mistralSubEnabled: boolean
+  /** true when the server has a hosted Antigravity ACP worker configured */
+  antigravityEnabled?: boolean
+  /** true when the server has a hosted Claude Code ACP worker configured */
+  claudeAcpEnabled?: boolean
+  /** true when the server has a hosted Codex ACP worker configured */
+  codexAcpEnabled?: boolean
+  /** true when the server has a hosted Mistral Vibe ACP worker configured */
+  mistralAcpEnabled?: boolean
   /** the menu each provider's picker offers: curated for the built-in
    *  kinds, as listed for each connected custom provider */
   menus: Partial<Record<ModelAccountKind, AgentModelOption[]>>
@@ -965,6 +975,27 @@ export const api = {
   setDefaultRunner: (provider: RunnerProvider) =>
     req<ModelAccounts>('/api/agent-runners/default', { method: 'PUT', body: JSON.stringify({ provider }) }),
   modelAccounts: () => req<ModelAccounts>('/api/model-account'),
+  acp: () => req<Record<AcpRuntimeId, AcpConnectionView>>('/api/acp'),
+  startAcpLogin: (runtime: AcpRuntimeId) =>
+    req<AcpLoginStart>(`/api/acp/${encodeURIComponent(runtime)}/login/start`, {
+      method: 'POST',
+    }),
+  completeAcpLogin: (runtime: AcpRuntimeId, loginId: string, code?: string) =>
+    req<AcpLoginCompleteResult>(`/api/acp/${encodeURIComponent(runtime)}/login/complete`, {
+      method: 'POST',
+      body: JSON.stringify(code ? { loginId, code } : { loginId }),
+    }),
+  cancelAcpLogin: (runtime: AcpRuntimeId) =>
+    req<{ ok: true }>(`/api/acp/${encodeURIComponent(runtime)}/login`, { method: 'DELETE' }),
+  refreshAcp: (runtime: AcpRuntimeId) =>
+    req<AcpConnectionView>(`/api/acp/${encodeURIComponent(runtime)}/refresh`, { method: 'POST' }),
+  updateAcp: (runtime: AcpRuntimeId, patch: { enabled?: boolean; model?: string; effort?: string | null }) =>
+    req<AcpConnectionView>(`/api/acp/${encodeURIComponent(runtime)}`, {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }),
+  disconnectAcp: (runtime: AcpRuntimeId) =>
+    req<AcpConnectionView>(`/api/acp/${encodeURIComponent(runtime)}`, { method: 'DELETE' }),
   agentModels: (kind: ModelAccountKind) =>
     req<AgentModelCatalog>(`/api/model-account/models?kind=${encodeURIComponent(kind)}`),
   chatgptAuthorize: () =>
@@ -1209,6 +1240,41 @@ export const adminApi = {
   instanceSettings: () => req<AdminInstanceSettings>('/api/admin/instance-settings'),
   updateInstanceSettings: (patch: InstanceSettingsPatch) =>
     req<AdminInstanceSettings>('/api/admin/instance-settings', { method: 'PATCH', body: JSON.stringify(patch) }),
+  acp: () => req<Record<AcpRuntimeId, AcpConnectionView>>('/api/admin/acp'),
+  startAcpLogin: (runtime: AcpRuntimeId) =>
+    req<AcpLoginStart>(`/api/admin/acp/${encodeURIComponent(runtime)}/login/start`, {
+      method: 'POST',
+    }),
+  completeAcpLogin: (runtime: AcpRuntimeId, loginId: string, code?: string) =>
+    req<AcpLoginCompleteResult>(`/api/admin/acp/${encodeURIComponent(runtime)}/login/complete`, {
+      method: 'POST',
+      body: JSON.stringify(code ? { loginId, code } : { loginId }),
+    }),
+  cancelAcpLogin: (runtime: AcpRuntimeId) =>
+    req<{ ok: true }>(`/api/admin/acp/${encodeURIComponent(runtime)}/login`, { method: 'DELETE' }),
+  refreshAcp: (runtime: AcpRuntimeId) =>
+    req<AcpConnectionView>(`/api/admin/acp/${encodeURIComponent(runtime)}/refresh`, { method: 'POST' }),
+  updateAcp: (
+    runtime: AcpRuntimeId,
+    patch: {
+      enabled?: boolean
+      model?: string
+      effort?: string | null
+      allowedModels?: string[] | null
+      maxEffort?: string | null
+    },
+  ) =>
+    req<AcpConnectionView>(`/api/admin/acp/${encodeURIComponent(runtime)}`, {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }),
+  setDefaultAcp: (runtime: AcpRuntimeId) =>
+    req<Record<AcpRuntimeId, AcpConnectionView>>('/api/admin/acp/default', {
+      method: 'PUT',
+      body: JSON.stringify({ runtime }),
+    }),
+  disconnectAcp: (runtime: AcpRuntimeId) =>
+    req<AcpConnectionView>(`/api/admin/acp/${encodeURIComponent(runtime)}`, { method: 'DELETE' }),
   stats: () => req<AdminStats>('/api/admin/stats'),
   users: () => req<AdminUser[]>('/api/admin/users'),
   workspaces: () => req<AdminWorkspace[]>('/api/admin/workspaces'),

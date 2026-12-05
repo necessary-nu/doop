@@ -10,6 +10,23 @@ import * as workspaces from './workspaces.ts'
 import { loadOidcConfig, loginProvidersConfig } from './auth.ts'
 import { getInstanceSettings, ssoAdminSignedIn, updateInstanceSettings } from './instanceSettings.ts'
 import { isInstanceSettingsPatch } from '../shared/instanceSettings.ts'
+import {
+  AcpRequestError,
+  acpConfigSchema,
+  acpView,
+  acpViewsFor,
+  cancelAcpAuth,
+  completeAcpAuth,
+  disconnectAcp,
+  refreshAcpCatalog,
+  saveAcpConfig,
+  setInstanceAcpDefault,
+  startAcpAuth,
+} from './acpConnections.ts'
+import { ACP_INSTANCE_OWNER } from './acpHost.ts'
+import { isAcpRuntime } from '../shared/acp.ts'
+import { onFeedback } from './resident.ts'
+import { z } from 'zod'
 
 /**
  * Instance-admin surface, mounted at /api/admin (so already behind the
@@ -157,4 +174,119 @@ adminRouter.post('/workspaces/:id/members', async (req, res) => {
   if (!workspaces.addMember(ws.id, user.id, role, req.user!.id))
     return res.status(409).json({ error: 'already a member' })
   res.json({ ok: true })
+})
+
+function wakeAllCanvases() {
+  for (const canvas of store.canvases.values()) onFeedback(canvas.id)
+}
+
+const completeLoginBody = z.object({ loginId: z.uuid(), code: z.string().min(1).max(4096).optional() }).strict()
+
+/** Instance-wide hosted ACP worker administration (Antigravity + Claude Code ACP). */
+adminRouter.get('/acp', async (_req, res) => {
+  try {
+    res.json(await acpViewsFor(ACP_INSTANCE_OWNER))
+  } catch (error) {
+    console.error('[admin/acp] status failed:', error instanceof Error ? error.message : 'unknown')
+    res.status(503).json({ error: 'ACP status unavailable.' })
+  }
+})
+
+adminRouter.put('/acp/default', async (req, res) => {
+  const runtime: unknown = req.body?.runtime
+  if (!isAcpRuntime(runtime)) return res.status(400).json({ error: 'Unknown ACP runtime.' })
+  try {
+    await setInstanceAcpDefault(runtime)
+    res.json(await acpViewsFor(ACP_INSTANCE_OWNER))
+    wakeAllCanvases()
+  } catch (error) {
+    console.error('[admin/acp] default update failed:', error instanceof Error ? error.message : 'unknown')
+    res.status(409).json({ error: error instanceof Error ? error.message : 'Could not change the default.' })
+  }
+})
+
+adminRouter.get('/acp/:runtime', async (req, res) => {
+  if (!isAcpRuntime(req.params.runtime)) return res.status(404).json({ error: 'Unknown ACP runtime.' })
+  try {
+    res.json(await acpView(req.params.runtime, ACP_INSTANCE_OWNER))
+  } catch (error) {
+    console.error('[admin/acp] view failed:', error instanceof Error ? error.message : 'unknown')
+    res.status(503).json({ error: 'ACP status unavailable.' })
+  }
+})
+
+adminRouter.post('/acp/:runtime/login/start', async (req, res) => {
+  if (!isAcpRuntime(req.params.runtime)) return res.status(404).json({ error: 'Unknown ACP runtime.' })
+  try {
+    res.json(await startAcpAuth(req.params.runtime, ACP_INSTANCE_OWNER))
+  } catch (error) {
+    console.error('[admin/acp] login start failed:', error instanceof Error ? error.message : 'unknown')
+    const status = error instanceof AcpRequestError ? error.status : 503
+    res.status(status).json({ error: error instanceof Error ? error.message : 'Could not start sign-in.' })
+  }
+})
+
+adminRouter.post('/acp/:runtime/login/complete', async (req, res) => {
+  if (!isAcpRuntime(req.params.runtime)) return res.status(404).json({ error: 'Unknown ACP runtime.' })
+  const parsed = completeLoginBody.safeParse(req.body)
+  if (!parsed.success) return res.status(400).json({ error: 'Paste the authorization code or redirect URL.' })
+  try {
+    const result = await completeAcpAuth(
+      req.params.runtime,
+      ACP_INSTANCE_OWNER,
+      parsed.data.loginId,
+      parsed.data.code,
+      req.user!.id,
+    )
+    if ('pending' in result) return res.status(202).json(result)
+    res.json(result)
+    if (result.enabled) wakeAllCanvases()
+  } catch (error) {
+    console.error('[admin/acp] login complete failed:', error instanceof Error ? error.message : 'unknown')
+    const status = error instanceof AcpRequestError ? error.status : 400
+    res.status(status).json({ error: error instanceof Error ? error.message : 'Could not complete sign-in.' })
+  }
+})
+
+adminRouter.delete('/acp/:runtime/login', async (req, res) => {
+  if (!isAcpRuntime(req.params.runtime)) return res.status(404).json({ error: 'Unknown ACP runtime.' })
+  await cancelAcpAuth(req.params.runtime, ACP_INSTANCE_OWNER)
+  res.json({ ok: true })
+})
+
+adminRouter.post('/acp/:runtime/refresh', async (req, res) => {
+  if (!isAcpRuntime(req.params.runtime)) return res.status(404).json({ error: 'Unknown ACP runtime.' })
+  try {
+    const view = await refreshAcpCatalog(req.params.runtime, ACP_INSTANCE_OWNER, req.user!.id)
+    res.json(view)
+    if (view.enabled) wakeAllCanvases()
+  } catch (error) {
+    console.error('[admin/acp] refresh failed:', error instanceof Error ? error.message : 'unknown')
+    const status = error instanceof AcpRequestError ? error.status : 503
+    res.status(status).json({ error: error instanceof Error ? error.message : 'Could not reach the worker.' })
+  }
+})
+
+adminRouter.put('/acp/:runtime', async (req, res) => {
+  if (!isAcpRuntime(req.params.runtime)) return res.status(404).json({ error: 'Unknown ACP runtime.' })
+  const parsed = acpConfigSchema.safeParse(req.body)
+  if (!parsed.success) return res.status(400).json({ error: 'Invalid ACP setting.' })
+  try {
+    const view = await saveAcpConfig(req.params.runtime, ACP_INSTANCE_OWNER, parsed.data, req.user!.id)
+    res.json(view)
+    if (parsed.data.enabled !== false && view.enabled) wakeAllCanvases()
+  } catch (error) {
+    console.error('[admin/acp] update failed:', error instanceof Error ? error.message : 'unknown')
+    res.status(409).json({ error: error instanceof Error ? error.message : 'Could not save ACP settings.' })
+  }
+})
+
+adminRouter.delete('/acp/:runtime', async (req, res) => {
+  if (!isAcpRuntime(req.params.runtime)) return res.status(404).json({ error: 'Unknown ACP runtime.' })
+  try {
+    res.json(await disconnectAcp(req.params.runtime, ACP_INSTANCE_OWNER))
+  } catch (error) {
+    console.error('[admin/acp] disconnect failed:', error instanceof Error ? error.message : 'unknown')
+    res.status(503).json({ error: 'Could not disconnect.' })
+  }
 })

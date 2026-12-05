@@ -166,6 +166,14 @@ const schema = {
 
   /* ------------------------------------------------ resident agents */
   DOOP_AGENT_PROVIDER: str({ choices: ['anthropic', 'azure', 'mistral'], default: 'anthropic' }),
+  DOOP_ANTIGRAVITY_WORKER_URL: str({ default: '' }),
+  DOOP_ANTIGRAVITY_WORKER_TOKEN: str({ default: '' }),
+  DOOP_CLAUDE_ACP_WORKER_URL: str({ default: '' }),
+  DOOP_CLAUDE_ACP_WORKER_TOKEN: str({ default: '' }),
+  DOOP_CODEX_ACP_WORKER_URL: str({ default: '' }),
+  DOOP_CODEX_ACP_WORKER_TOKEN: str({ default: '' }),
+  DOOP_MISTRAL_ACP_WORKER_URL: str({ default: '' }),
+  DOOP_MISTRAL_ACP_WORKER_TOKEN: str({ default: '' }),
   ANTHROPIC_API_KEY: str({ default: undefined }),
   /* Mistral La Plateforme key for the free tier when DOOP_AGENT_PROVIDER=mistral */
   MISTRAL_API_KEY: str({ default: undefined }),
@@ -174,7 +182,7 @@ const schema = {
   AZURE_OPENAI_DEPLOYMENT: str({ default: undefined }),
   AZURE_OPENAI_API_VERSION: str({ default: undefined }),
   AZURE_OPENAI_REASONING_EFFORT: str({ default: undefined }),
-  RESIDENT_TASK_LIMIT: nonNegativeInt({ default: 0 }),
+  RESIDENT_TASK_LIMIT: int(-1)({ default: 0 }),
   /* incident kill switch: a frame write stops pushing a changed main into every
      other frame synchronously (each catches up on its own next write) */
   DOOP_DEFER_COMPONENT_PROPAGATION: bool({ default: false }),

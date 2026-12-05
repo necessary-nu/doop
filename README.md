@@ -471,6 +471,14 @@ the operator or the desktop app provides them:
 - **Gemini cloud pilot** — an operator-managed prototype running the official Gemini CLI in an
   isolated worker using Google sign-in. Disabled by default; see the
   [pilot setup and verification guide](docs/gemini-cloud-pilot.md).
+- **Hosted ACP workers (Antigravity, Claude Code, Codex, Mistral Vibe)** — opt-in isolated worker
+  containers (`docker compose --profile acp up -d`) running `agy acp`,
+  `@agentclientprotocol/claude-agent-acp`, `@agentclientprotocol/codex-acp`, and `mistral-vibe`
+  (`vibe-acp`). Work both **instance-wide** in `/admin → Doop Agent` (with admin-chosen default
+  runtime, allowed models, and maximum thinking level under `RESIDENT_TASK_LIMIT`, where `-1` is
+  unlimited) and **per-user** in `/settings → Doop Agent` (lifting `RESIDENT_TASK_LIMIT` and
+  appearing in the composer model picker), with isolated profile directories per user and
+  interactive OAuth / device sign-in in the UI. Setup: [Hosted ACP workers](docs/antigravity-worker.md).
 - **Claude API key** — pay-as-you-go on the user's own Anthropic account.
 - **Claude Plan (desktop app)** — the Doop desktop app runs the Doop Agent through the user's own
   local Claude Code login (`claude -p`), with a per-run scoped MCP token. Once switched on it takes

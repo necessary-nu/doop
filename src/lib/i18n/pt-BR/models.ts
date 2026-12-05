@@ -1,6 +1,10 @@
 import type { Catalog } from '..'
 
 export const models: Catalog['models'] = {
+  antigravityTool: 'Ferramenta',
+  antigravityCompleted: 'Concluída',
+  antigravityFailed: 'Falhou',
+  antigravityWorking: 'Em andamento',
   /* shared by every plan row */
   /* uma conta conectada desligada: mantida, mas fora de uso */
   off: 'Desligado',
@@ -275,4 +279,29 @@ export const models: Catalog['models'] = {
   customTestPassed: '{model} respondeu com uma chamada de ferramenta. Pronto para usar.',
   customSave: 'Salvar',
   customAdd: 'Adicionar provedor',
+
+  methodAcp: 'ACP',
+  methodOauth: 'OAuth',
+  methodApiKey: 'Chave de API',
+  methodLocalCli: 'CLI local',
+  methodCustom: 'Personalizado',
+
+  antigravityName: 'Antigravity',
+  antigravityShort: 'Sua conta do Google — hospedado neste servidor',
+  claudeAcpName: 'Claude Code',
+  claudeAcpShort: 'Sua assinatura do Claude — hospedado neste servidor',
+  codexAcpName: 'Codex',
+  codexAcpShort: 'Sua conta do ChatGPT / Codex — hospedado neste servidor',
+  mistralAcpName: 'Mistral Vibe',
+  mistralAcpShort: 'Sua conta da Mistral — hospedado neste servidor',
+  acpWaitingBrowser: 'Aguardando você concluir o login no navegador…',
+  acpDeviceCodeStep: 'Digite este código único quando solicitado:',
+  acpOffline: 'Worker offline',
+  acpRefreshModels: 'Atualizar modelos',
+  acpReconnect: 'Reconectar',
+  acpSignInStep1: '1. Abra este link no navegador e autorize {name}:',
+  acpSignInOpenLink: 'Abrir login de {name}',
+  acpSignInStep2: 'Cole o código de autorização ou a URL de redirecionamento abaixo:',
+  acpSignInPlaceholder: 'Cole o código de autorização ou a URL…',
+  acpSignInFinish: 'Concluir conexão',
 }

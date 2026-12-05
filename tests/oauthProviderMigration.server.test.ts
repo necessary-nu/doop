@@ -19,8 +19,12 @@ const OAUTH_PROVIDER_MIGRATION = journal.entries.find((entry) => entry.tag === '
 /* What the migrations after 0067 made. Taking 0067 back takes them back too (the server
    applies every migration newer than the journal's last row), so each must be undone here:
    a migration added after 0067 that creates a table lists it. */
-const LATER_TABLES = ['cli_agent_preferences', 'integration_missed_deletions', 'integration_packages']
-
+const LATER_TABLES = [
+  'cli_agent_preferences',
+  'integration_missed_deletions',
+  'integration_packages',
+  'acp_connections',
+]
 const NEW_TABLES = [
   'oauth_opaque_access_token',
   'oauth_refresh_token',

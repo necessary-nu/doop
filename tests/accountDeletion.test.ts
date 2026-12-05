@@ -36,12 +36,17 @@ vi.mock('../server/db/index.ts', () => ({
 }))
 vi.mock('../server/workspaces.ts', () => ({
   workspaceIdsFor: (userId: string) => [...rig.workspaces].filter(([, m]) => m.has(userId)).map(([id]) => id),
-  removeMember: (workspaceId: string, userId: string) => rig.workspaces.get(workspaceId)?.delete(userId) ?? false,
+  handleMemberAccountDeleted: async (workspaceId: string, userId: string) => {
+    rig.workspaces.get(workspaceId)?.delete(userId)
+  },
 }))
+vi.mock('../server/webhooks.ts', () => ({ dropUserWebhooks: vi.fn() }))
 vi.mock('../server/slack/jobs.ts', () => ({ disconnectAgent: vi.fn(), startSlackWorker: vi.fn() }))
 vi.mock('../server/linear/jobs.ts', () => ({ disconnectAgent: vi.fn(), startLinearWorker: vi.fn() }))
+vi.mock('../server/acpConnections.ts', () => ({ disconnectAllUserAcp: vi.fn() }))
 import { store } from '../server/store.ts'
 import { AccountDeletionRefused, purgeUserData } from '../server/accountDeletion.ts'
+import { disconnectAllUserAcp } from '../server/acpConnections.ts'
 import { extensions, type ServerExtension } from '../server/extensions.ts'
 import { disconnectAgent as disconnectSlack } from '../server/slack/jobs.ts'
 import { disconnectAgent as disconnectLinear } from '../server/linear/jobs.ts'
@@ -83,10 +88,11 @@ it('deletes only the canvases nobody else can reach, and leaves the rest', async
   expect(rig.dbDeletes).toBe(7)
 })
 
-it('disconnects the Slack and Linear agents, so no installation outlives its installer', async () => {
+it('disconnects the Slack, Linear, and ACP agents, so no installation outlives its owner', async () => {
   await purgeUserData('alice')
   expect(disconnectSlack).toHaveBeenCalledWith('alice')
   expect(disconnectLinear).toHaveBeenCalledWith('alice')
+  expect(disconnectAllUserAcp).toHaveBeenCalledWith('alice')
 })
 
 it("stops the deletion, saying which integration, when one's onUserDeleted fails or never answers", async () => {

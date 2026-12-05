@@ -1,5 +1,7 @@
 import { useState } from 'react'
 import { navigate } from '../App'
+import { authClient } from '../lib/auth'
+import { useMe } from '../lib/me'
 import { useT, type PlainMessageKey } from '../lib/i18n'
 import { ModelAccountPanel } from '../components/ModelAccount'
 import { ImageModelCard } from '../components/ImageModelCard'
@@ -30,6 +32,7 @@ import {
 } from '../components/ui/icons'
 import { Tabs, TabsList, TabsTrigger } from '../components/ui/tabs'
 import { Button } from '../components/ui/button'
+import { Callout } from '../components/ui/callout'
 import { Progress } from '../components/ui/progress'
 import {
   DashContent,
@@ -81,6 +84,8 @@ export function Settings() {
   /* the sub-nav switches panes rather than scrolling to an anchor — on a page
      this short an anchor jump looks like nothing happened */
   const [pane, setPane] = useState<Pane>(initialPane)
+  const { data: session } = authClient.useSession()
+  const me = useMe(session?.user.id)
   const t = useT()
   const { allowance, refresh } = useAllowance()
   const left = allowance ? Math.max(0, allowance.limit - allowance.used) : null
@@ -96,11 +101,13 @@ export function Settings() {
       ? allowance.byoKind === 'gemini-cloud'
         ? t('settings.meterGeminiCloud')
         : null
-      : allowance.limit <= 0
-        ? t('settings.meterNoFreeTasks')
-        : left === 0
-          ? t('settings.meterUsedUp')
-          : t('settings.meterLeft', { left: left ?? 0, count: allowance.limit })
+      : allowance.limit < 0
+        ? t('settings.meterUnlimited')
+        : allowance.limit === 0
+          ? t('settings.meterNoFreeTasks')
+          : left === 0
+            ? t('settings.meterUsedUp')
+            : t('settings.meterLeft', { left: left ?? 0, count: allowance.limit })
     : null
 
   return (
@@ -199,6 +206,20 @@ export function Settings() {
               <DashSubtitle>{t(panes[pane].blurb)}</DashSubtitle>
             </div>
           </div>
+
+          {me?.admin && (
+            <Callout className="mt-4 flex max-w-[1000px] flex-wrap items-center justify-between gap-2 text-ink-soft">
+              <span>{t(pane === 'agent' ? 'settings.adminAgentHint' : 'settings.adminHint')}</span>
+              <Button
+                variant="link"
+                size="inline"
+                className="font-medium text-brand"
+                onClick={() => navigate(pane === 'agent' ? '/admin?tab=agent' : '/admin')}
+              >
+                {t(pane === 'agent' ? 'settings.adminAgentHintLink' : 'settings.adminHintLink')}
+              </Button>
+            </Callout>
+          )}
 
           <Tabs value={pane} onValueChange={(next) => setPane(next as Pane)} className="mt-4 flex md:hidden">
             <TabsList

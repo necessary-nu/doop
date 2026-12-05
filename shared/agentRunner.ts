@@ -18,23 +18,26 @@ import {
   type CliAgentProvider,
   type LocalProvider,
 } from './localAgent.ts'
+import { ACP_RUNTIMES, ACP_RUNTIME_LABELS, isAcpRuntime, type AcpRuntimeId } from './acp.ts'
 
 /** A connection by name, or a custom provider (`custom:<id>`) a person added. */
-export type RunnerProvider = LocalProvider | AccountKindName | CustomProviderKind
+export type RunnerProvider = LocalProvider | AcpRuntimeId | AccountKindName | CustomProviderKind
 
 /** The connections Doop knows by name; custom providers are named by their person. */
-const RUNNER_PROVIDERS: readonly (LocalProvider | AccountKindName)[] = [
+const RUNNER_PROVIDERS: readonly (LocalProvider | AcpRuntimeId | AccountKindName)[] = [
   'claude-local',
   ...CLI_AGENT_PROVIDERS,
+  ...ACP_RUNTIMES,
   ...(Object.keys(ACCOUNT_KIND_LABELS) as AccountKindName[]),
 ]
 
-export const RUNNER_NAMES: Record<LocalProvider | AccountKindName, string> = {
+export const RUNNER_NAMES: Record<LocalProvider | AcpRuntimeId | AccountKindName, string> = {
   'claude-local': 'Claude Plan',
   ...(Object.fromEntries(CLI_AGENTS.map((agent) => [cliAgentProvider(agent), CLI_AGENT_NAMES[agent]])) as Record<
     CliAgentProvider,
     string
   >),
+  ...ACP_RUNTIME_LABELS,
   ...ACCOUNT_KIND_LABELS,
 }
 
@@ -48,7 +51,7 @@ export interface RunnerPick {
 }
 
 const MAX_MODEL_ID = 120
-const MAX_EFFORT_ID = 20
+const MAX_EFFORT_ID = 120
 
 export function isRunnerProvider(value: unknown): value is RunnerProvider {
   return (
@@ -95,6 +98,8 @@ export interface AgentRunner {
   email?: string
   /** the Claude Plan or a CLI agent: whether a desktop that can run it is polling right now */
   online?: boolean
+  /** true when backed by an instance-wide worker (obeys RESIDENT_TASK_LIMIT) */
+  serverTier?: true
   /** The subscription sign-in was refused, so work sent here fails
    *  until the person connects it again in Settings */
   signedOut?: true
@@ -132,6 +137,11 @@ export function resolveRunnerPick(
     runners.runners.find((r) => r.provider === runners.default) ??
     runners.runners[0]
   if (!runner) return undefined
+  if (isAcpRuntime(runner.provider)) {
+    const model = stored?.provider === runner.provider && stored.model ? stored.model : runner.model
+    const effort = stored?.provider === runner.provider && stored.effort ? stored.effort : runner.effort
+    return { runner, pick: { provider: runner.provider, model, ...(effort ? { effort } : {}) } }
+  }
   const model = stored?.provider === runner.provider && stored.model ? stored.model : runner.model
   const choices = runnerEfforts(runner, model)
   const wanted = stored?.provider === runner.provider && stored.effort ? stored.effort : runner.effort

@@ -198,6 +198,7 @@ export const panels = {
   promptReconnect: 'Reconnect',
 
   modelAria: 'Model: {label}',
+  modelServerTier: '{name} · Instance',
   modelNoAccount: 'Nothing connected yet — the Doop Agent runs on the server’s model when one is set up.',
   modelSettings: 'Model settings…',
   modelConnect: 'Connect a model…',

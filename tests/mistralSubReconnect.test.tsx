@@ -76,7 +76,13 @@ it.each(['absent', 'signedOut'] as const)(
   async (state) => {
     await render(state)
     if (state === 'signedOut') expect(container.textContent).toContain('Signed out — Mistral ended this sign-in')
-    await act(async () => button(state === 'signedOut' ? 'Reconnect' : 'Connect')!.click())
+    const leChatRow = Array.from(container.querySelectorAll('[role="listitem"]')).find((item) =>
+      item.textContent?.includes('Le Chat'),
+    )!
+    const action = Array.from(leChatRow.querySelectorAll('button')).find(
+      (item) => item.textContent === (state === 'signedOut' ? 'Reconnect' : 'Connect'),
+    )!
+    await act(async () => action.click())
     expect(mocks.authorize).toHaveBeenCalledOnce()
     expect(window.open).toHaveBeenCalledWith('https://mistral.test/authorize', '_blank', 'noopener')
     await tick()

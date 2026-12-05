@@ -18,8 +18,10 @@ import {
   GridIcon,
   LockIcon,
   MessageSquareIcon,
+  ServerIcon,
   UsersIcon,
 } from '../components/ui/icons'
+import { AdminAcp } from '../components/AdminAcp'
 import { SignInSettings } from '../components/SignInSettings'
 import { Tabs, TabsList, TabsTrigger } from '../components/ui/tabs'
 import { Button } from '../components/ui/button'
@@ -64,7 +66,13 @@ const LINK_TITLE = {
   edit: 'admin.linkAccessEdit',
 } as const satisfies Record<SharedAccess, PlainMessageKey>
 
-type Tab = 'canvases' | 'users' | 'feedback' | 'signin'
+type Tab = 'canvases' | 'users' | 'feedback' | 'signin' | 'agent'
+
+function initialAdminTab(): Tab {
+  const param = new URLSearchParams(location.search).get('tab')
+  if (param === 'users' || param === 'feedback' || param === 'signin' || param === 'agent') return param
+  return 'canvases'
+}
 
 /* the header's search, for the tabs that are lists */
 const SEARCH_LABEL: Partial<Record<Tab, PlainMessageKey>> = {
@@ -88,7 +96,7 @@ export function Admin() {
   const [data, setData] = useState<{ total: number; canvases: AdminCanvas[] } | null>(null)
   const [users, setUsers] = useState<AdminUser[] | null>(null)
   const [stats, setStats] = useState<AdminStats | null>(null)
-  const [tab, setTab] = useState<Tab>('canvases')
+  const [tab, setTab] = useState<Tab>(initialAdminTab)
   /* the ban/unban awaiting "are you sure" — an in-app dialog, since
      window.confirm is a silent "cancel" in the desktop shell's webview */
   const [confirmBan, setConfirmBan] = useState<{ user: AdminUser; banned: boolean } | null>(null)
@@ -201,6 +209,14 @@ export function Admin() {
           >
             {t('admin.signInNav')}
           </DashNavItem>
+          <DashNavItem
+            density="rail"
+            icon={<ServerIcon size="rail" />}
+            active={tab === 'agent'}
+            onClick={() => setTab('agent')}
+          >
+            {t('admin.agentNav')}
+          </DashNavItem>
         </nav>
         <RailFooter />
       </DashSidebar>
@@ -261,6 +277,9 @@ export function Admin() {
               <TabsTrigger value="signin">
                 <LockIcon size="rail" /> {t('admin.signInTab')}
               </TabsTrigger>
+              <TabsTrigger value="agent">
+                <ServerIcon size="rail" /> {t('admin.agentTab')}
+              </TabsTrigger>
             </TabsList>
           </Tabs>
 
@@ -314,6 +333,8 @@ export function Admin() {
             <AgentFeedbackList q={q} />
           ) : tab === 'signin' ? (
             <SignInSettings />
+          ) : tab === 'agent' ? (
+            <AdminAcp />
           ) : (
             <div className="mt-4 overflow-hidden rounded-panel border border-line bg-surface shadow-card">
               {users === null && <p className="mt-7 text-copy text-ink-soft">…</p>}

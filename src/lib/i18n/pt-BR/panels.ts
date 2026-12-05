@@ -198,6 +198,7 @@ export const panels: Catalog['panels'] = {
   promptReconnect: 'Reconectar',
 
   modelAria: 'Modelo: {label}',
+  modelServerTier: '{name} · Instância',
   modelNoAccount: 'Nada conectado ainda — o Doop Agent usa o modelo do servidor quando houver um configurado.',
   modelSettings: 'Configurações do modelo…',
   modelConnect: 'Conectar um modelo…',

@@ -467,6 +467,8 @@ export interface AgentTask {
   /** a job with countable steps (an import): how far along it is. Live only
    *  — not persisted; a task whose server died mid-job is closed on expiry */
   progress?: { done: number; total: number }
+  /** Transient hosted-agent progress; the final reply is persisted separately. */
+  acpProgress?: import('./acp.ts').AcpProgress
 }
 
 export interface CardTarget {
@@ -516,6 +518,7 @@ export type GithubImportRunner =
 /** Human feedback left on an agent task: an open request on the canvas that ANY
  *  agent can pick up — delivered inside the next identified agent tool result. */
 export interface TaskFeedback {
+  acpProgress?: import('./acp.ts').AcpProgress
   id: string
   taskId: string
   canvasId: string

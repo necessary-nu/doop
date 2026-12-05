@@ -8,6 +8,14 @@
 import { AGENT_MODELS, effortFor } from './openaiAgent.ts'
 import { geminiCloudWorkerFor } from './geminiCloudRuns.ts'
 import { localAgentRuns } from './localAgentRuns.ts'
+import {
+  acpView,
+  clampInstanceAcpPick,
+  listAcpConnectionsForOwner,
+  resolveInstanceAcpDefault,
+} from './acpConnections.ts'
+import { ACP_INSTANCE_OWNER, acpHostFor } from './acpHost.ts'
+import { ACP_RUNTIMES, ACP_RUNTIME_LABELS, isAcpRuntime, type AcpRuntimeId } from '../shared/acp.ts'
 import { readConnections } from './agentDefaults.ts'
 import {
   accountModelFor,
@@ -114,6 +122,22 @@ export async function listRunners(userId: string): Promise<AgentRunners> {
   const { connections, subMenu } = await connectionsWithMenu(userId)
   const runners: AgentRunner[] = []
   const { plan } = connections
+  for (const runtime of ACP_RUNTIMES) {
+    if (!connections.acp.includes(runtime)) continue
+    const view = await acpView(runtime, userId, { probeTimeoutMs: 500 }).catch(() => undefined)
+    if (!view?.enabled || !view.catalog) continue
+    runners.push({
+      provider: runtime,
+      name: ACP_RUNTIME_LABELS[runtime],
+      online: view.state === 'ready',
+      model: view.model ?? view.catalog.model,
+      ...(view.effort ? { effort: view.effort } : {}),
+      models: view.catalog.models.map((option) => ({ ...option, blurb: '' })),
+      ...(view.catalog.efforts.length
+        ? { efforts: view.catalog.efforts.map((option) => ({ ...option, blurb: '' })) }
+        : {}),
+    })
+  }
   if (plan.enabled) {
     runners.push({
       provider: 'claude-local',
@@ -160,7 +184,42 @@ export async function listRunners(userId: string): Promise<AgentRunners> {
       ...(efforts ? { efforts } : {}),
     })
   }
-  const fallback = geminiCloudWorkerFor(userId) ? ('gemini-cloud' as const) : connections.default
+  const personalFallback = geminiCloudWorkerFor(userId) ? ('gemini-cloud' as const) : connections.default
+  // Expose admin-enabled instance-wide ACP runtimes (clamped to admin's allowedModels & maxEffort)
+  // for any runtime the user hasn't personally connected in Settings.
+  const instanceAdded: AcpRuntimeId[] = []
+  const instanceRows = await listAcpConnectionsForOwner(ACP_INSTANCE_OWNER).catch(() => [])
+  const instanceByRuntime = new Map(
+    instanceRows.filter((row) => isAcpRuntime(row.runtime)).map((row) => [row.runtime as AcpRuntimeId, row]),
+  )
+  for (const runtime of ACP_RUNTIMES) {
+    if (connections.acp.includes(runtime)) continue
+    const row = instanceByRuntime.get(runtime)
+    if (!row?.enabled || !acpConfigured(runtime)) continue
+    try {
+      if (acpHostFor(runtime)?.binding !== row.hostBinding) continue
+    } catch {
+      continue
+    }
+    const view = await acpView(runtime, ACP_INSTANCE_OWNER, { probeTimeoutMs: 500 }).catch(() => undefined)
+    if (!view?.enabled || !view.catalog) continue
+    const clamped = clampInstanceAcpPick(row)
+    if (clamped.blocked || !clamped.models.length) continue
+    instanceAdded.push(runtime)
+    runners.push({
+      provider: runtime,
+      name: ACP_RUNTIME_LABELS[runtime],
+      serverTier: true,
+      online: view.state === 'ready',
+      model: clamped.model,
+      ...(clamped.effort ? { effort: clamped.effort } : {}),
+      models: clamped.models.map((option) => ({ ...option, blurb: '' })),
+      ...(clamped.efforts.length ? { efforts: clamped.efforts.map((option) => ({ ...option, blurb: '' })) } : {}),
+    })
+  }
+  const fallback =
+    personalFallback ??
+    (instanceAdded.length ? await resolveInstanceAcpDefault(instanceAdded).catch(() => instanceAdded[0]) : undefined)
   return { runners, ...(fallback ? { default: fallback } : {}) }
 }
 
@@ -172,11 +231,23 @@ export interface AccountsView {
   default?: RunnerProvider
   chatgptEnabled: boolean
   mistralSubEnabled: boolean
+  antigravityEnabled: boolean
+  claudeAcpEnabled: boolean
+  codexAcpEnabled: boolean
+  mistralAcpEnabled: boolean
   /** the menu per kind: the built-in curated ones, and each connected
    *  custom provider's own list */
   menus: Record<string, ModelOption[]>
   /** whether this server lets people add custom providers at all */
   customProviders: boolean
+}
+
+function acpConfigured(runtime: AcpRuntimeId): boolean {
+  try {
+    return !!acpHostFor(runtime)
+  } catch {
+    return false
+  }
 }
 
 export async function accountsView(userId: string): Promise<AccountsView> {
@@ -186,6 +257,10 @@ export async function accountsView(userId: string): Promise<AccountsView> {
     ...(connections.default ? { default: connections.default } : {}),
     chatgptEnabled: chatgptConnectEnabled(),
     mistralSubEnabled: mistralSubConnectEnabled(),
+    antigravityEnabled: acpConfigured('antigravity'),
+    claudeAcpEnabled: acpConfigured('claude-acp'),
+    codexAcpEnabled: acpConfigured('codex-acp'),
+    mistralAcpEnabled: acpConfigured('mistral-acp'),
     menus: {
       ...MODEL_MENUS,
       /* a connected Le Chat subscription's menu is its live catalog (hosted

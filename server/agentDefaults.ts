@@ -13,6 +13,9 @@ import { agentDefaults } from './db/schema.ts'
 import { getAccounts, runsAgent, type ModelAccount } from './modelAccounts.ts'
 import { getLocalAgentPreference } from './localAgentPreferences.ts'
 import { getCliAgentPreferences, NO_CLI_AGENTS, type CliAgentPreferences } from './cliAgentPreferences.ts'
+import { listAcpConnectionsForOwner } from './acpConnections.ts'
+import { acpHostFor } from './acpHost.ts'
+import { isAcpRuntime, type AcpRuntimeId } from '../shared/acp.ts'
 import { isRunnerProvider, type RunnerProvider } from '../shared/agentRunner.ts'
 import {
   CLI_AGENTS,
@@ -42,14 +45,16 @@ export function resolveDefault(
   planOn: boolean,
   accounts: readonly ModelAccount[],
   cliOn: readonly CliAgentProvider[] = [],
+  acpEnabled: readonly AcpRuntimeId[] = [],
 ): RunnerProvider | undefined {
   /* an image-only provider is a connection, but never the agent's */
   const on = accounts.filter((account) => account.enabled && runsAgent(account))
   if (stored === 'claude-local' && planOn) return stored
   if (stored && cliOn.some((provider) => provider === stored)) return stored
+  if (isAcpRuntime(stored) && acpEnabled.includes(stored)) return stored
   if (stored && on.some((account) => account.kind === stored)) return stored
   if (planOn) return 'claude-local'
-  return on[0]?.kind ?? cliOn[0]
+  return on[0]?.kind ?? acpEnabled[0] ?? cliOn[0]
 }
 
 /** The CLI agents that are switched on, as the connections they are. */
@@ -63,21 +68,32 @@ export interface Connections {
   /** the CLI agents on the person's desktop; absent reads as all off */
   cli?: CliAgentPreferences
   accounts: ModelAccount[]
+  acp: AcpRuntimeId[]
   default: RunnerProvider | undefined
 }
 
 export async function readConnections(userId: string): Promise<Connections> {
-  const [plan, cli, accounts, stored] = await Promise.all([
+  const [plan, cli, accounts, acpRows, stored] = await Promise.all([
     getLocalAgentPreference(userId),
     getCliAgentPreferences(userId),
     getAccounts(userId),
+    listAcpConnectionsForOwner(userId).catch(() => []),
     /* an unreadable mark is no mark: the fallback order still runs the work */
     getStoredDefault(userId).catch((err: unknown) => {
       console.error('[doop-agent] could not read the default connection', err)
       return undefined
     }),
   ])
-  return { plan, cli, accounts, default: resolveDefault(stored, plan.enabled, accounts, cliAgentsOn(cli)) }
+  const acp: AcpRuntimeId[] = []
+  for (const row of acpRows) {
+    if (!row.enabled || !isAcpRuntime(row.runtime)) continue
+    try {
+      if (acpHostFor(row.runtime)?.binding === row.hostBinding) acp.push(row.runtime)
+    } catch {
+      /* misconfigured worker is not usable */
+    }
+  }
+  return { plan, cli, accounts, acp, default: resolveDefault(stored, plan.enabled, accounts, cliAgentsOn(cli), acp) }
 }
 
 /** Whether a connection the desktop carries out (the Plan, a CLI agent) is switched on. */
@@ -89,7 +105,7 @@ export function localProviderOn(connections: Connections, provider: RunnerProvid
 
 /** The account a provider names, when it is connected and on. */
 export function usableAccount(connections: Connections, provider: RunnerProvider | undefined): ModelAccount | null {
-  if (!provider || localAgentKindOf(provider)) return null
+  if (!provider || localAgentKindOf(provider) || isAcpRuntime(provider)) return null
   return (
     connections.accounts.find((account) => account.kind === provider && account.enabled && runsAgent(account)) ?? null
   )

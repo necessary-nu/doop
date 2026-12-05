@@ -13,6 +13,7 @@ import {
 import { useLocalAgent } from '../lib/localAgent'
 import { CLI_AGENT_NAMES, CLI_DEFAULT_MODEL, cliModelOption, type CliAgentId } from '../../shared/localAgent'
 import { useT } from '../lib/i18n'
+import { Badge } from './ui/badge'
 import { Button } from './ui/button'
 import { AvailableRow, ConnectionRow, ModelSelect } from './ConnectionTable'
 import { Disclosure } from './ui/collapsible'
@@ -87,6 +88,7 @@ export function CliAgentRow({
   const preference = preferences?.[agent]
   const native = natives[agent]
   const mark = <AppIcon brand={AGENT_MARK[agent]} />
+  const methodTag = <Badge>{t('models.methodLocalCli')}</Badge>
   const mine = local.agent === agent
   const running = mine && local.running
   const runError = mine ? local.error : ''
@@ -96,6 +98,7 @@ export function CliAgentRow({
       <AvailableRow
         mark={mark}
         name={name}
+        tag={methodTag}
         sub={t('models.desktopOnly')}
         action={
           <a
@@ -133,6 +136,7 @@ export function CliAgentRow({
       <AvailableRow
         mark={mark}
         name={name}
+        tag={methodTag}
         sub={t('models.cliAgentShort', { agent: name })}
         action={
           supported ? (
@@ -200,6 +204,7 @@ export function CliAgentRow({
     <ConnectionRow
       mark={mark}
       name={name}
+      tag={methodTag}
       sub={sub}
       state={active ? 'on' : 'off'}
       isDefault={isDefault}
