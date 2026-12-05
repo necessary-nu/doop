@@ -86,7 +86,7 @@ import {
   roomMessageNeeds,
 } from './access.ts'
 import { isLinkAccess, roleAllows, type CanvasRole } from '../shared/canvasRole.ts'
-import { auth, initAuth, syncAdmins, getUserName, loginProvidersConfig } from './auth.ts'
+import { auth, initAuth, isBanned, onUserBanned, syncAdmins, getUserName, loginProvidersConfig } from './auth.ts'
 import { getInstanceSettings, hydrateInstanceSettings, loginPolicy } from './instanceSettings.ts'
 import { adminRouter } from './admin.ts'
 import { communityRouter, parseListing, publishableFrames } from './community.ts'
@@ -140,6 +140,7 @@ import { customProvidersEnabled } from './customProviderFetch.ts'
 import { customProvidersRouter, modelAccountsRouter } from './routes/modelAccounts.ts'
 import { setStoredDefault } from './agentDefaults.ts'
 import { exceedsCardTargetLimit, MAX_CARD_TARGETS } from '../shared/cardScope.ts'
+import { isAutomationCard } from '../shared/automations.ts'
 import { isRunnerProvider } from '../shared/agentRunner.ts'
 import { mentionedRole } from '../shared/agents.ts'
 import { hydrateCustomAgents, rosterFor, teamOfCanvas } from './customAgents.ts'
@@ -451,6 +452,20 @@ function sharingClosed(canvasId: string) {
   refreshRoomRoles(canvasId)
 }
 workspaces.onCanvasSharingClosed(sharingClosed)
+workspaces.onWorkspaceAccessChanged((canvasIds) => {
+  for (const canvasId of canvasIds) refreshRoomRoles(canvasId)
+})
+
+function disconnectUserSockets(userId: string) {
+  for (const conn of [...conns.values()]) {
+    if (conn.userId === userId) conn.ws.close(4403, 'account suspended')
+  }
+}
+
+onUserBanned((userId) => {
+  userEvents.disconnectUser(userId)
+  disconnectUserSockets(userId)
+})
 
 function send(ws: WebSocket, msg: ServerMessage) {
   if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg))
@@ -462,6 +477,10 @@ function broadcast(canvasId: string, msg: ServerMessage, excludeClientId?: strin
   const composed = (frame: WireFrame) => (legacy ??= legacyFrameOf(canvasId, frame))
   for (const c of room(canvasId)) {
     if (excludeClientId && c.presence.clientId === excludeClientId) continue
+    if (!connRole(c)) {
+      c.ws.close(4403, 'no access')
+      continue
+    }
     const shown = c.userId ? msg : forGuest(msg)
     if (shown) send(c.ws, forPages(c, shown, composed))
   }
@@ -858,6 +877,12 @@ app.get('/i/:id.:ext', async (req, res) => {
      one frame's html when it starts (store.renderableFrame) */
   const frame = store.getFrame(id)
   if (!frame) return res.status(404).end()
+  const canvas = store.getCanvas(frame.canvasId)
+  const restrictedSharing = !!canvas && !workspaces.linkSharingAllowed(canvas.workspaceId)
+  if (restrictedSharing) {
+    const session = await auth.api.getSession({ headers: fromNodeHeaders(req.headers) }).catch(() => null)
+    if (!session || !canvasRole(session.user.id, canvas)) return res.status(404).end()
+  }
 
   /* ?element=<data-doop-id> or ?selector=<css>: one layer, cut from the render */
   const layer = layerRefFromQuery(req.query)
@@ -895,7 +920,7 @@ app.get('/i/:id.:ext', async (req, res) => {
   const { buf } = result
 
   res.set('Content-Type', ext === 'jpg' ? 'image/jpeg' : 'image/png')
-  res.set('Cache-Control', 'public, max-age=60')
+  res.set('Cache-Control', restrictedSharing ? 'private, no-store' : 'public, max-age=60')
   if (req.query.download !== undefined) {
     const safe = frame.name.replace(/[^\w\- ]+/g, '').trim() || 'frame'
     const part = layer ? ` ${'elementId' in layer ? layer.elementId : 'layer'}` : ''
@@ -974,6 +999,19 @@ app.put<{ token: string; name?: string }>(['/u/:token', '/u/:token/:name'], asyn
     return res
       .status(410)
       .json({ error: 'invalid, expired or already-used upload ticket — request a new one via the upload_asset tool' })
+  if (ticket.ownerId && (await isBanned(ticket.ownerId))) {
+    endTicketUpload(token, false)
+    res.status(403).json({ error: 'account suspended' })
+    req.destroy()
+    return
+  }
+  const ticketCanvas = store.getCanvas(ticket.canvasId)
+  if (ticket.kind !== 'font' && (!ticketCanvas || (ticket.ownerId && !canEditCanvas(ticket.ownerId, ticketCanvas)))) {
+    endTicketUpload(token, false)
+    res.status(403).json({ error: 'no edit access to this canvas' })
+    req.destroy()
+    return
+  }
   let success = false
   try {
     /* on any early rejection, destroy the request stream — otherwise curl
@@ -1043,7 +1081,7 @@ app.put<{ token: string; name?: string }>(['/u/:token', '/u/:token/:name'], asyn
        says "read only".
    An allowlist, not a blocklist: whatever endpoints a future better-auth
    plugin adds are refused by default rather than discovered later. */
-const MCP_OAUTH_PATHS = /^\/api\/auth\/(mcp\/|oauth2\/(authorize|consent|continue|token))/
+const MCP_OAUTH_PATHS = /^\/api\/auth\/(mcp\/|oauth2\/(authorize|consent|continue|token)|one-time-token\/)/
 const VIEW_AS_ALLOWED = /^\/api\/auth\/(sign-out|admin\/stop-impersonating)$/
 /* What better-auth's OAuth provider and its jwt plugin serve that Doop has no use for: client,
    consent and resource management over HTTP (clients register through /oauth2/register and
@@ -1072,9 +1110,13 @@ app.all('/api/auth/{*splat}', async (req, res, next) => {
       .json({ code: 'SIGNUP_DISABLED', message: 'Sign-up with email and password is off on this instance.' })
   }
   const restricted = MCP_OAUTH_PATHS.test(req.path) || (req.method !== 'GET' && !VIEW_AS_ALLOWED.test(req.path))
-  if (restricted) {
+  const isGetSession = req.method === 'GET' && req.path === '/api/auth/get-session'
+  if ((restricted || !isGetSession) && req.headers.cookie) {
     const session = await auth.api.getSession({ headers: fromNodeHeaders(req.headers) }).catch(() => null)
-    if (session && (session.session as { impersonatedBy?: string | null }).impersonatedBy) {
+    if (session && agentKeys.isEmbedSession(session.session.userAgent) && !isGetSession) {
+      return res.status(403).json({ error: 'editor canvas session cannot access auth endpoints' })
+    }
+    if (restricted && session && (session.session as { impersonatedBy?: string | null }).impersonatedBy) {
       return res.status(403).json({ error: 'viewing as another user — read only' })
     }
   }
@@ -1212,8 +1254,30 @@ declare global {
       user?: SessionUser
       /** admin's user id when this session is a "view as" — see /api/admin */
       impersonatedBy?: string
+      /** true when this session was minted for an embedded editor canvas view (server/editorConnect.ts) */
+      embedSession?: boolean
     }
   }
+}
+
+/* What an embedded editor canvas view (server/editorConnect.ts) is allowed to call under /api.
+   An embed session is minted from an agent key (`dpk_…`), so it must never grant account-level
+   or instance-admin capabilities beyond canvas reading/editing: no /api/admin, /api/agent-keys,
+   /api/mcp-*, /api/webhooks, /api/workspaces writes, /api/billing, /api/model-account writes,
+   /api/custom-providers, /api/integrations, /api/automations, /api/local-agent, /api/cli,
+   /api/editor, canvas deletion, sharing, collaborator, workspace, sync-key, github or library
+   publish/unpublish endpoints. */
+const EMBED_GET_PATHS =
+  /^\/(me|me\/events|agent-allowance|agent-runners|image-model|model-account|home\/activity|canvases|workspaces|workspaces\/[^/]+\/libraries|fonts|agents|skills|community(\/.*)?|github\/app|image-descriptions|notifications|canvases\/[^/]+|canvases\/[^/]+\/library)$/
+const EMBED_CANVAS_SUBPATHS =
+  /^\/canvases\/[^/]+\/(agents|fonts|skills|people|sync-flow|guidelines(\/.*)?|tokens(\/.*)?|styleguide\.md|references(\/.*)?|proposals\/[^/]+|pages(\/.*)?|guides(\/.*)?|frames(\/.*)?|stack|components(\/.*)?|component-libraries|library\/sync|comments(\/.*)?|cards(\/.*)?|import(\/.*)?|storybook(\/.*)?|export\.pdf|assets(\/.*)?|upload-ticket|actor|thumbnail|image-descriptions)$/
+const EMBED_ENTITY_PATHS = /^\/(frames|comments|tasks|feedback|assets)(\/.*)?$/
+
+function isEmbedAllowedApi(method: string, routePath: string): boolean {
+  if (method === 'GET' && EMBED_GET_PATHS.test(routePath)) return true
+  if (EMBED_CANVAS_SUBPATHS.test(routePath)) return true
+  if (EMBED_ENTITY_PATHS.test(routePath)) return true
+  return false
 }
 /* an OAuth redirect begun in the desktop app lands in the system browser,
    whose session (if any) is not the app's: relay it back to the app before
@@ -1226,6 +1290,7 @@ app.use('/api', async (req, res, next) => {
     if (!session) return res.status(401).json({ error: 'unauthorized' })
     req.user = session.user
     req.impersonatedBy = (session.session as { impersonatedBy?: string | null }).impersonatedBy ?? undefined
+    req.embedSession = agentKeys.isEmbedSession(session.session.userAgent)
     /* Viewing as someone else is read-only, full stop. Every doop mutation is
        a non-GET REST call — the websocket after `join` carries only cursor,
        editing and frame:drag — so this single rule covers the whole surface.
@@ -1233,6 +1298,9 @@ app.use('/api', async (req, res, next) => {
        out and stop-impersonating are unaffected. */
     if (req.impersonatedBy && req.method !== 'GET') {
       return res.status(403).json({ error: 'viewing as another user — read only' })
+    }
+    if (req.embedSession && !isEmbedAllowedApi(req.method, req.path)) {
+      return res.status(403).json({ error: 'editor canvas session is limited to canvas actions' })
     }
     next()
   } catch (err) {
@@ -1251,7 +1319,7 @@ mountCliSessionRoutes(app)
 app.use('/api', (req, res, next) => {
   if (req.get(COMPOSES_HEADER)) return next()
   const json = res.json.bind(res)
-  res.json = (body?: unknown) => json(withComposedFrames(body))
+  res.json = (body?: unknown) => json(withComposedFrames(body, req.user?.id))
   next()
 })
 
@@ -1259,23 +1327,32 @@ const FRAME_HOLDERS = ['frame', 'frames', 'canvas'] as const
 
 function isFrameWithHtml(value: object): value is Frame {
   const frame = value as Partial<Frame>
-  return typeof frame.id === 'string' && typeof frame.canvasId === 'string' && carriesHtml(value as Frame)
+  return (
+    !('frameId' in value) &&
+    typeof frame.id === 'string' &&
+    typeof frame.canvasId === 'string' &&
+    carriesHtml(value as Frame)
+  )
 }
 
 /** An answer with every frame in it composed: a frame, a list of frames, or an object
  *  holding them under `frame`, `frames` or `canvas`. The answer itself when it has none. */
-function withComposedFrames(body: unknown, depth = 0): unknown {
+function withComposedFrames(body: unknown, userId: string | undefined, depth = 0): unknown {
   if (Array.isArray(body)) {
-    const items: unknown[] = body.map((item) => withComposedFrames(item, depth + 1))
+    const items: unknown[] = body.map((item) => withComposedFrames(item, userId, depth + 1))
     return items.some((item, i) => item !== body[i]) ? items : body
   }
   if (!body || typeof body !== 'object' || depth > 3) return body
-  if (isFrameWithHtml(body)) return composedFrame(body, { partial: actions.isFrameStreaming(body.id) })
+  if (isFrameWithHtml(body)) {
+    const canvas = store.getCanvas(body.canvasId)
+    if (!canvas || !canvasRole(userId, canvas) || store.getFrame(body.id)?.canvasId !== body.canvasId) return body
+    return composedFrame(body, { partial: actions.isFrameStreaming(body.id) })
+  }
   let next: Record<string, unknown> | undefined
   for (const key of FRAME_HOLDERS) {
     const held = (body as Record<string, unknown>)[key]
     if (held === undefined) continue
-    const composed = withComposedFrames(held, depth + 1)
+    const composed = withComposedFrames(held, userId, depth + 1)
     if (composed !== held) next = { ...(next ?? (body as Record<string, unknown>)), [key]: composed }
   }
   return next ?? body
@@ -1327,7 +1404,7 @@ const HTML_FREE_CANVAS_ROUTES: readonly [method: string, path: RegExp][] = [
 function canvasRouteTarget(req: express.Request): LoadTarget | undefined {
   const canvasId = String(req.params.id)
   const canvas = store.getCanvas(canvasId)
-  if (!canvas) return undefined
+  if (!canvas || !canvasRole(req.user?.id, canvas)) return undefined
   if (HTML_FREE_CANVAS_ROUTES.some(([method, path]) => req.method === method && path.test(req.path))) return undefined
   const body: unknown = req.body
   /* a ticket for the actor: the frame the browser is about to edit there, so
@@ -1359,6 +1436,8 @@ function frameRouteTarget(req: express.Request): LoadTarget | undefined {
   const frameId = String(req.params.id)
   const canvasId = store.getFrame(frameId)?.canvasId
   if (!canvasId) return undefined
+  const canvas = store.getCanvas(canvasId)
+  if (!canvas || !canvasRole(req.user?.id, canvas)) return undefined
   if ((req.method === 'DELETE' && req.path === '/') || req.path.startsWith('/instances')) return wholeCanvas(canvasId)
   return framesOfCanvas(canvasId, [frameId])
 }
@@ -1369,6 +1448,8 @@ function commentRouteTarget(req: express.Request): LoadTarget | undefined {
   const comment = actions.findComment(String(req.params.id))
   if (!comment) return undefined
   const canvasId = comment.canvasId
+  const canvas = store.getCanvas(canvasId)
+  if (!canvas || !canvasRole(req.user?.id, canvas)) return undefined
   const moveTo = (req.body as { frameId?: unknown } | undefined)?.frameId
   const frameIds = [comment.frameId, moveTo].filter(
     (id): id is string => typeof id === 'string' && store.getFrame(id)?.canvasId === canvasId,
@@ -1601,7 +1682,7 @@ app.get('/api/canvases/:id/skills', (req, res) => {
         ? { personal: true }
         : null
   res.json({
-    skills: skillsForCanvas(canvas).map(({ handle, description }) => ({ handle, description })),
+    skills: addIn ? skillsForCanvas(canvas).map(({ handle, description }) => ({ handle, description })) : [],
     addIn,
   } satisfies CanvasSkills)
 })
@@ -1947,11 +2028,12 @@ app.get('/api/canvases/:id/members', async (req, res) => {
         .where(inArray(authSchema.user.id, ids))
     : []
   const byId = new Map(rows.map((r) => [r.id, r]))
+  const durable = hasDurableCanvasAccess(req.user!.id, c)
   res.json(
     ids.map((id) => ({
       userId: id,
       name: byId.get(id)?.name ?? 'Unknown',
-      email: byId.get(id)?.email ?? '',
+      email: durable ? (byId.get(id)?.email ?? '') : '',
       image: avatarUrl(byId.get(id)?.image),
       owner: id === c.ownerId,
     })),
@@ -2003,6 +2085,7 @@ app.delete('/api/canvases/:id/members/:userId', (req, res) => {
   if (c.ownerId !== req.user!.id && req.params.userId !== req.user!.id)
     return res.status(403).json({ error: 'only the owner can remove collaborators' })
   if (!store.removeMember(c.id, req.params.userId)) return res.status(404).json({ error: 'not a collaborator' })
+  refreshRoomRoles(c.id)
   userEvents.notifyUsers([req.params.userId], { type: 'canvases' })
   res.json({ ok: true })
 })
@@ -2073,8 +2156,9 @@ app.post('/api/canvases/:id/github', async (req, res) => {
     /* app mode: a signed pass from the install round-trip stands in for the
        token, binding the GitHub App installation to this canvas */
     let grants: githubApp.InstallationGrant[] | undefined
-    if (typeof req.body?.pass === 'string') {
-      grants = githubApp.redeemInstallPass(req.body.pass, c.id)
+    const pass = typeof req.body?.pass === 'string' ? req.body.pass : undefined
+    if (pass !== undefined) {
+      grants = githubApp.redeemInstallPass(pass, c.id, req.user!.id)
       if (!grants) return res.status(400).json({ error: 'the GitHub install handoff expired — connect again' })
     }
     const conn = await github.createConnection({
@@ -2085,6 +2169,7 @@ app.post('/api/canvases/:id/github', async (req, res) => {
       branch: typeof req.body?.branch === 'string' ? req.body.branch : undefined,
       createdBy: req.user!.id,
     })
+    if (pass !== undefined) githubApp.redeemInstallPass(pass, c.id, req.user!.id, { consume: true })
     res.json({ ...github.connectionInfo(conn), frames: github.importedFrameCount(c, conn.id) })
   } catch (e) {
     res.status(400).json({ error: e instanceof Error ? e.message : 'could not connect the repository' })
@@ -2113,6 +2198,7 @@ app.post('/api/canvases/:id/github/app/start', (req, res) => {
    picker opens in a new tab, straight to the install screen with a state
    for this canvas, so a fresh install on another account returns here too. */
 app.get('/api/canvases/:id/github/app/install', (req, res) => {
+  if (req.impersonatedBy) return res.status(403).json({ error: 'viewing as another user — read only' })
   const c = requireDurableCanvas(req, res, req.params.id)
   if (!c) return
   if (!githubApp.appEnabled()) return res.status(400).json({ error: 'the GitHub App is not configured' })
@@ -2129,26 +2215,34 @@ app.get('/api/canvases/:id/github/app/install', (req, res) => {
    stands for. Then swaps state for the pass and returns to the canvas,
    where the import modal shows the repo picker. */
 app.get('/api/github/app/setup', async (req, res) => {
+  if (req.impersonatedBy) return res.status(403).json({ error: 'viewing as another user — read only' })
   const rawState = String(req.query.state ?? '')
   const code = String(req.query.code ?? '')
+  const userId = req.user!.id
+  const canConnect = (canvasId: string, stateUserId: string) => {
+    if (stateUserId !== userId) return false
+    const canvas = store.getCanvas(canvasId)
+    return !!canvas && hasDurableCanvasAccess(userId, canvas)
+  }
   /* failures land back on the canvas with a visible reason — a silent
      homepage redirect reads as "nothing happened" */
   const fail = (canvasId: string, reason: string) =>
     res.redirect(`/c/${encodeURIComponent(canvasId)}?ghError=${encodeURIComponent(reason)}`)
   const succeed = (canvasId: string, grants: githubApp.InstallationGrant[]) =>
     res.redirect(
-      `/c/${encodeURIComponent(canvasId)}?ghInstall=${encodeURIComponent(githubApp.issueInstallPass(canvasId, grants))}`,
+      `/c/${encodeURIComponent(canvasId)}?ghInstall=${encodeURIComponent(githubApp.issueInstallPass(canvasId, userId, grants))}`,
     )
 
   /* return leg of Connect's authorize step: the installations this GitHub
      user already has go straight to the repo picker; none, on to install */
   const find = githubApp.verifyFindState(rawState)
   if (find) {
+    if (!canConnect(find.canvasId, find.userId)) return res.redirect('/')
     if (!code) return fail(find.canvasId, 'GitHub authorization was cancelled — connect again when you’re ready')
     try {
       const grants = await githubApp.userAccess(code)
       if (grants?.length) return succeed(find.canvasId, grants)
-      if (grants) return res.redirect(githubApp.installUrl(githubApp.signInstallState(find.canvasId, find.userId)))
+      if (grants) return res.redirect(githubApp.installUrl(githubApp.signInstallState(find.canvasId, userId)))
     } catch {
       /* fall through to the error redirect */
     }
@@ -2159,6 +2253,7 @@ app.get('/api/github/app/setup', async (req, res) => {
      produced the code the configure screen didn't */
   const oauth = githubApp.verifyOauthState(rawState)
   if (oauth) {
+    if (!canConnect(oauth.canvasId, oauth.userId)) return res.redirect('/')
     try {
       const grants = await githubApp.userAccess(code, [oauth.installationId])
       if (grants?.length) return succeed(oauth.canvasId, grants)
@@ -2169,7 +2264,7 @@ app.get('/api/github/app/setup', async (req, res) => {
   }
 
   const state = githubApp.verifyInstallState(rawState)
-  if (!state) return res.redirect('/')
+  if (!state || !canConnect(state.canvasId, state.userId)) return res.redirect('/')
   const installationId = String(req.query.installation_id ?? '')
   if (!/^\d+$/.test(installationId))
     return fail(state.canvasId, 'GitHub sent no installation back — try connecting again')
@@ -2177,7 +2272,8 @@ app.get('/api/github/app/setup', async (req, res) => {
   /* app already installed on that account: GitHub showed the configure
      screen and returned WITHOUT an OAuth code — bounce through authorize
      (instant for an already-authorized user) purely to get one */
-  if (!code) return res.redirect(githubApp.oauthBounceUrl(githubApp.signOauthState(state.canvasId, installationId)))
+  if (!code)
+    return res.redirect(githubApp.oauthBounceUrl(githubApp.signOauthState(state.canvasId, installationId, userId)))
 
   try {
     const grants = await githubApp.userAccess(code, [installationId])
@@ -2191,7 +2287,7 @@ app.get('/api/github/app/setup', async (req, res) => {
 app.get('/api/canvases/:id/github/app/repos', async (req, res) => {
   const c = requireDurableCanvas(req, res, req.params.id)
   if (!c) return
-  const grants = githubApp.redeemInstallPass(String(req.query.pass ?? ''), c.id)
+  const grants = githubApp.redeemInstallPass(String(req.query.pass ?? ''), c.id, req.user!.id)
   if (!grants) return res.status(400).json({ error: 'the GitHub install handoff expired — connect again' })
   res.json(githubApp.listReposAcross(grants))
 })
@@ -3586,7 +3682,7 @@ app.post('/api/comments/:id/retry', async (req, res) => {
   if (!gate.ok) {
     return res.status(403).json({ error: 'resident_limit', used: gate.used, limit: gate.limit })
   }
-  res.json(actions.retryComment(req.params.id, req.user!.name))
+  res.json(actions.retryComment(req.params.id, req.user!.name, req.user!.id))
 })
 
 /* Import one page immediately, or discover + import a user-reviewed set of
@@ -3617,6 +3713,10 @@ for (const extension of extensions) {
   if (extension.canvasRouter) {
     app.use(
       `/api/canvases/:id/${extension.id}`,
+      (req, res, next) => {
+        if (!requireCanvas(req, res, String(req.params.id), 'view')) return
+        next()
+      },
       extension.canvasRouter({ requireCanvas, takeImportSlot, undoRequest: undoRequestWrites }),
     )
   }
@@ -3743,11 +3843,16 @@ app.post('/api/canvases/:canvasId/cards/:id/done', (req, res) => {
 
 app.post('/api/canvases/:canvasId/cards/:id/retry', async (req, res) => {
   if (!requireCanvas(req, res, req.params.canvasId, 'edit')) return
+  const existing = actions.getTasks(req.params.canvasId).find((t) => t.id === req.params.id && t.queuedBy)
+  if (!existing) return res.status(404).json({ error: 'card not found' })
+  if ((existing.kind || isAutomationCard(existing)) && existing.queuedByUserId !== req.user!.id) {
+    return res.status(403).json({ error: 'only the person who started this card can retry it' })
+  }
   const gate = await allowance.consumeResidentTask(req.user!.id)
   if (!gate.ok) {
     return res.status(403).json({ error: 'resident_limit', used: gate.used, limit: gate.limit })
   }
-  const card = actions.retryCard(req.params.canvasId, req.params.id, req.user!.name)
+  const card = actions.retryCard(req.params.canvasId, req.params.id, req.user!.name, req.user!.id)
   if (!card) return res.status(404).json({ error: 'card not found' })
   res.json(card)
 })
@@ -3782,7 +3887,7 @@ app.post('/api/feedback/:id/retry', async (req, res) => {
   if (!gate.ok) {
     return res.status(403).json({ error: 'resident_limit', used: gate.used, limit: gate.limit })
   }
-  res.json(actions.retryTaskFeedback(req.params.id, req.user!.name))
+  res.json(actions.retryTaskFeedback(req.params.id, req.user!.name, req.user!.id))
 })
 
 app.get('/api/frames/:id/screenshot.png', async (req, res) => {
@@ -3838,9 +3943,13 @@ app.all('/mcp', handleMcpRequest)
    handlers into Express). The provider names its end-session endpoint, which Doop keeps
    closed (UNUSED_AUTH_PATHS): a document must not send a client to an address that answers
    404, so it is left out. */
+function requestOrigin(req: express.Request): string {
+  return env.isProduction ? env.BETTER_AUTH_URL : `${req.protocol}://${req.get('host')}`
+}
+
 function discoveryDocument(handler: (req: globalThis.Request) => Promise<globalThis.Response>) {
   return async (req: express.Request, res: express.Response) => {
-    const out = await handler(new globalThis.Request(`${req.protocol}://${req.get('host')}${req.originalUrl}`))
+    const out = await handler(new globalThis.Request(`${requestOrigin(req)}${req.originalUrl}`))
     const { end_session_endpoint: _closed, ...document } = (await out.json()) as Record<string, unknown>
     res.status(out.status)
     out.headers.forEach((v, k) => k.toLowerCase() !== 'content-length' && res.setHeader(k, v))
@@ -3866,7 +3975,7 @@ app.get('/.well-known/openid-configuration', (req, res) =>
    serve the same document, the shape Linear ships. */
 function protectedResourceMetadata(req: express.Request, res: express.Response) {
   res.json({
-    resource: `${req.protocol}://${req.get('host')}/mcp`,
+    resource: `${requestOrigin(req)}/mcp`,
     authorization_servers: [env.BETTER_AUTH_URL],
     jwks_uri: `${env.BETTER_AUTH_URL}/api/auth/jwks`,
     scopes_supported: MCP_SCOPES,
@@ -4183,9 +4292,14 @@ wss.on('connection', (ws, upgradeReq) => {
     }
 
     if (!conn) return
+    if (conn.userId && (await isBanned(conn.userId))) {
+      ws.close(4403, 'account suspended')
+      return
+    }
     /* every visitor reads the pages it opens, view-as and guests included */
     if (msg.type === 'page:load') {
       if (connRole(conn)) void sendPage(conn, msg.pageId)
+      else ws.close(4403, 'no access')
       return
     }
     if (msg.type === 'pages:shown') {

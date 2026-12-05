@@ -456,9 +456,7 @@ describe('design jobs', () => {
   })
 
   it('answers a slash command in the channel and threads under its own message', async () => {
-    await receiveRequest(
-      mention({ threadTs: undefined, responseUrl: 'https://hooks.slack.test/commands/T0DOOP/1/abc' }),
-    )
+    await receiveRequest(mention({ threadTs: undefined, responseUrl: 'https://hooks.slack.com/commands/T0DOOP/1/abc' }))
     await tickSlack()
     const row = await session()
     const ack = sent.find((request) => request.method === 'chat.postMessage')!
@@ -474,9 +472,7 @@ describe('design jobs', () => {
       if (String(url).endsWith('/chat.postMessage')) return Response.json({ ok: false, error: 'not_in_channel' })
       return working(url, options)
     })
-    await receiveRequest(
-      mention({ threadTs: undefined, responseUrl: 'https://hooks.slack.test/commands/T0DOOP/1/abc' }),
-    )
+    await receiveRequest(mention({ threadTs: undefined, responseUrl: 'https://hooks.slack.com/commands/T0DOOP/1/abc' }))
     await tickSlack()
     await tickSlack()
     const row = await session()

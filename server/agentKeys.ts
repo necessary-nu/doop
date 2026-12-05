@@ -86,8 +86,14 @@ export function listAgentKeys(userId: string): Promise<AgentKeyInfo[]> {
 
 /** The `userAgent` of the browser sessions a key's editor extension opened for its
  *  canvas views (server/editorConnect.ts): they end with the key. */
+const EMBED_SESSION_PREFIX = 'doop-editor-embed:'
+
 export function embedSessionAgent(keyId: string): string {
-  return `doop-editor-embed:${keyId}`
+  return `${EMBED_SESSION_PREFIX}${keyId}`
+}
+
+export function isEmbedSession(userAgent: string | null | undefined): boolean {
+  return typeof userAgent === 'string' && userAgent.startsWith(EMBED_SESSION_PREFIX)
 }
 
 /** Revocation is deletion: the next MCP request with the secret gets a 401, and
@@ -102,6 +108,11 @@ export async function deleteAgentKey(userId: string, id: string): Promise<boolea
       .delete(authSession)
       .where(and(eq(authSession.userId, userId), eq(authSession.userAgent, embedSessionAgent(id))))
   return gone.length > 0
+}
+
+/** Revoke every agent key belonging to a user (e.g. on account ban). */
+export async function revokeAllAgentKeys(userId: string): Promise<void> {
+  await db.delete(agentKeys).where(eq(agentKeys.userId, userId))
 }
 
 /* lastUsedAt is display metadata ("still in use?"), not an audit log — one

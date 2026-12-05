@@ -43,49 +43,51 @@ describe('install handoff signatures', () => {
     const state = signInstallState('canvas1', 'user1')
     expect(verifyInstallState(state)).toEqual({ canvasId: 'canvas1', userId: 'user1' })
     const grants = [grant('12345', 'me/site')]
-    const pass = issueInstallPass('canvas1', grants)
-    expect(redeemInstallPass(pass, 'canvas1')).toEqual(grants)
+    const pass = issueInstallPass('canvas1', 'user1', grants)
+    expect(redeemInstallPass(pass, 'canvas1', 'user1')).toEqual(grants)
   })
 
   it('stands for every grant found for the user, capped and numeric only, and keeps the repos off the URL', () => {
     const grants = [grant('1', 'me/site'), grant('22', 'org/app', 'org/site'), grant('333')]
-    const pass = issueInstallPass('canvas1', grants)
-    expect(redeemInstallPass(pass, 'canvas1')).toEqual(grants)
+    const pass = issueInstallPass('canvas1', 'user1', grants)
+    expect(redeemInstallPass(pass, 'canvas1', 'user1')).toEqual(grants)
     expect(pass).not.toContain('org')
     expect(pass.length).toBeLessThan(120)
     const many = Array.from({ length: 15 }, (_, i) => grant(String(i + 1)))
-    expect(redeemInstallPass(issueInstallPass('canvas1', many), 'canvas1')).toHaveLength(10)
-    expect(() => issueInstallPass('canvas1', [])).toThrow(/invalid id/)
-    expect(() => issueInstallPass('canvas1', [grant('1,2')])).toThrow(/invalid id/)
+    expect(redeemInstallPass(issueInstallPass('canvas1', 'user1', many), 'canvas1', 'user1')).toHaveLength(10)
+    expect(() => issueInstallPass('canvas1', 'user1', [])).toThrow(/invalid id/)
+    expect(() => issueInstallPass('canvas1', 'user1', [grant('1,2')])).toThrow(/invalid id/)
   })
 
-  it('rejects tampering, wrong canvas, expiry, and a nonce it never issued', () => {
-    const pass = issueInstallPass('canvas1', [grant('12345')])
-    expect(redeemInstallPass(pass.slice(0, -2) + 'xx', 'canvas1')).toBeUndefined()
-    expect(redeemInstallPass(pass, 'canvas2')).toBeUndefined()
-    const expired = issueInstallPass('canvas1', [grant('12345')], Date.now() - 60 * 60_000)
-    expect(redeemInstallPass(expired, 'canvas1')).toBeUndefined()
+  it('rejects tampering, wrong canvas, wrong user, expiry, consumed passes, and a nonce it never issued', () => {
+    const pass = issueInstallPass('canvas1', 'user1', [grant('12345')])
+    expect(redeemInstallPass(pass.slice(0, -2) + 'xx', 'canvas1', 'user1')).toBeUndefined()
+    expect(redeemInstallPass(pass, 'canvas2', 'user1')).toBeUndefined()
+    expect(redeemInstallPass(pass, 'canvas1', 'user2')).toBeUndefined()
+    const expired = issueInstallPass('canvas1', 'user1', [grant('12345')], Date.now() - 60 * 60_000)
+    expect(redeemInstallPass(expired, 'canvas1', 'user1')).toBeUndefined()
     /* a state is not a pass */
-    expect(redeemInstallPass(signInstallState('canvas1', 'user1'), 'canvas1')).toBeUndefined()
+    expect(redeemInstallPass(signInstallState('canvas1', 'user1'), 'canvas1', 'user1')).toBeUndefined()
     /* two passes for one canvas stand for their own grants */
-    const other = issueInstallPass('canvas1', [grant('777', 'other/repo')])
-    expect(redeemInstallPass(other, 'canvas1')).toEqual([grant('777', 'other/repo')])
-    expect(redeemInstallPass(pass, 'canvas1')).toEqual([grant('12345')])
+    const other = issueInstallPass('canvas1', 'user1', [grant('777', 'other/repo')])
+    expect(redeemInstallPass(other, 'canvas1', 'user1')).toEqual([grant('777', 'other/repo')])
+    expect(redeemInstallPass(pass, 'canvas1', 'user1', { consume: true })).toEqual([grant('12345')])
+    expect(redeemInstallPass(pass, 'canvas1', 'user1')).toBeUndefined()
   })
 
   it('keeps the oauth-bounce and find states distinct from install state and pass', () => {
-    const oauth = signOauthState('canvas1', '12345')
-    expect(verifyOauthState(oauth)).toEqual({ canvasId: 'canvas1', installationId: '12345' })
+    const oauth = signOauthState('canvas1', '12345', 'user1')
+    expect(verifyOauthState(oauth)).toEqual({ canvasId: 'canvas1', installationId: '12345', userId: 'user1' })
     const find = signFindState('canvas1', 'user1')
     expect(verifyFindState(find)).toEqual({ canvasId: 'canvas1', userId: 'user1' })
     /* the kinds must never be interchangeable */
     expect(verifyOauthState(signInstallState('canvas1', 'user1'))).toBeUndefined()
-    expect(verifyOauthState(issueInstallPass('canvas1', [grant('12345')]))).toBeUndefined()
-    expect(redeemInstallPass(oauth, 'canvas1')).toBeUndefined()
+    expect(verifyOauthState(issueInstallPass('canvas1', 'user1', [grant('12345')]))).toBeUndefined()
+    expect(redeemInstallPass(oauth, 'canvas1', 'user1')).toBeUndefined()
     expect(verifyInstallState(oauth)).toBeUndefined()
     expect(verifyFindState(signInstallState('canvas1', 'user1'))).toBeUndefined()
     expect(verifyInstallState(find)).toBeUndefined()
-    expect(redeemInstallPass(find, 'canvas1')).toBeUndefined()
+    expect(redeemInstallPass(find, 'canvas1', 'user1')).toBeUndefined()
   })
 
   it('builds the authorize bounce URL from the app client id', () => {

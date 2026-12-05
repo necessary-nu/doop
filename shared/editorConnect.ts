@@ -43,12 +43,16 @@ const EDITORS: Record<string, string> = {
 }
 
 const STATE_PATTERN = /^[0-9a-f]{32}$/
+/** a SHA-256 in base64url: what the extension's verifier hashes to */
+const CHALLENGE_PATTERN = /^[A-Za-z0-9_-]{43}$/
 
 export interface EditorConnectRequest {
   /** the editor's deep link, checked by editorRedirect */
   redirect: string
   /** the extension's random per-attempt value, handed back unchanged */
   state: string
+  /** the hash of the secret the extension will prove it holds when it trades the code */
+  challenge: string
 }
 
 /** The editor a deep link opens, or null when it is not one of ours: a known
@@ -74,8 +78,9 @@ export function parseEditorConnectQuery(search: string): EditorConnectRequest | 
   const query = new URLSearchParams(search)
   const redirect = query.get('redirect') ?? ''
   const state = query.get('state') ?? ''
-  if (!STATE_PATTERN.test(state) || !editorRedirect(redirect)) return null
-  return { redirect, state }
+  const challenge = query.get('challenge') ?? ''
+  if (!STATE_PATTERN.test(state) || !CHALLENGE_PATTERN.test(challenge) || !editorRedirect(redirect)) return null
+  return { redirect, state, challenge }
 }
 
 /** The deep link the browser follows once the code is minted: the editor's own,

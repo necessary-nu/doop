@@ -54,7 +54,7 @@ for (const [network, prefix] of [
   blockedIpv6.addSubnet(network, prefix, 'ipv6')
 }
 
-function isPrivateIp(rawIp: string): boolean {
+export function isPrivateIp(rawIp: string): boolean {
   const ip = rawIp.replace(/^\[|\]$/g, '')
   const family = net.isIP(ip)
   if (family === 0) return true
@@ -138,7 +138,7 @@ export function createPinnedLookup(expectedHost: string, addresses: PublicAddres
   }
 }
 
-async function fetchResolvedPublicUrl(
+export async function fetchResolvedPublicUrl(
   resolved: ResolvedPublicUrl,
   init: Omit<UndiciRequestInit, 'dispatcher'> = {},
 ): Promise<Response> {

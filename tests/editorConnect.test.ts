@@ -4,6 +4,7 @@ import { editorCallbackURL, editorRedirect, embedTarget, parseEditorConnectQuery
 /* The link rules of the editor extension's sign-in (shared/editorConnect.ts). */
 
 const STATE = '0123456789abcdef0123456789abcdef'
+const CHALLENGE = 'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM'
 
 describe('editorRedirect', () => {
   it('takes the deep link of every editor the extension runs in', () => {
@@ -31,21 +32,27 @@ describe('editorRedirect', () => {
 })
 
 describe('parseEditorConnectQuery', () => {
-  it('needs a state and an editor link', () => {
+  it('needs a state, challenge, and an editor link', () => {
     const redirect = encodeURIComponent('vscode://doop.doop/auth')
-    expect(parseEditorConnectQuery(`?redirect=${redirect}&state=${STATE}`)).toEqual({
+    expect(parseEditorConnectQuery(`?redirect=${redirect}&state=${STATE}&challenge=${CHALLENGE}`)).toEqual({
       redirect: 'vscode://doop.doop/auth',
       state: STATE,
+      challenge: CHALLENGE,
     })
-    expect(parseEditorConnectQuery(`?redirect=${redirect}`)).toBeNull()
-    expect(parseEditorConnectQuery(`?redirect=${redirect}&state=short`)).toBeNull()
-    expect(parseEditorConnectQuery(`?redirect=https%3A%2F%2Fevil.test&state=${STATE}`)).toBeNull()
+    expect(parseEditorConnectQuery(`?redirect=${redirect}&state=${STATE}`)).toBeNull()
+    expect(parseEditorConnectQuery(`?redirect=${redirect}&challenge=${CHALLENGE}`)).toBeNull()
+    expect(parseEditorConnectQuery(`?redirect=${redirect}&state=short&challenge=${CHALLENGE}`)).toBeNull()
+    expect(
+      parseEditorConnectQuery(`?redirect=https%3A%2F%2Fevil.test&state=${STATE}&challenge=${CHALLENGE}`),
+    ).toBeNull()
   })
 })
 
 describe('editorCallbackURL', () => {
   it('adds the code and state and keeps what the editor put on its link', () => {
-    const url = new URL(editorCallbackURL({ redirect: 'vscode://doop.doop/auth?windowId=2', state: STATE }, 'c0de'))
+    const url = new URL(
+      editorCallbackURL({ redirect: 'vscode://doop.doop/auth?windowId=2', state: STATE, challenge: CHALLENGE }, 'c0de'),
+    )
     expect(url.protocol).toBe('vscode:')
     expect(url.pathname).toBe('/auth')
     expect(url.searchParams.get('windowId')).toBe('2')
@@ -54,7 +61,9 @@ describe('editorCallbackURL', () => {
   })
 
   it('will not build a link for a redirect that is not an editor', () => {
-    expect(() => editorCallbackURL({ redirect: 'https://evil.test/auth', state: STATE }, 'c0de')).toThrow()
+    expect(() =>
+      editorCallbackURL({ redirect: 'https://evil.test/auth', state: STATE, challenge: CHALLENGE }, 'c0de'),
+    ).toThrow()
   })
 })
 

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { Client, startServer, type Server } from './harness.ts'
 
@@ -15,6 +16,8 @@ beforeAll(async () => {
 afterAll(() => server?.stop())
 
 const STATE = 'fedcba9876543210fedcba9876543210'
+const VERIFIER = 'dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk'
+const CHALLENGE = createHash('sha256').update(VERIFIER).digest('base64url')
 
 function post(path: string, body: unknown, headers: Record<string, string> = {}) {
   return fetch(server.base + path, {
@@ -34,17 +37,42 @@ describe('editor connect', () => {
   })
 
   it('refuses a redirect that is not an editor deep link', async () => {
-    const res = await owner.post('/api/editor/connect', { redirect: 'https://evil.test/auth', state: STATE })
+    const res = await owner.post('/api/editor/connect', {
+      redirect: 'https://evil.test/auth',
+      state: STATE,
+      challenge: CHALLENGE,
+    })
     expect(res.status).toBe(400)
   })
 
   it('needs a session to approve an editor', async () => {
-    const res = await post('/api/editor/connect', { redirect: 'vscode://doop.doop/auth', state: STATE })
+    const res = await post('/api/editor/connect', {
+      redirect: 'vscode://doop.doop/auth',
+      state: STATE,
+      challenge: CHALLENGE,
+    })
     expect(res.status).toBe(401)
   })
 
+  it('refuses an exchange without the matching PKCE verifier and burns the code', async () => {
+    const res = await owner.post('/api/editor/connect', {
+      redirect: 'vscode://doop.doop/auth',
+      state: STATE,
+      challenge: CHALLENGE,
+    })
+    expect(res.status).toBe(200)
+    const { url } = (await res.json()) as { url: string }
+    const code = new URL(url).searchParams.get('code')!
+    expect((await post('/editor/exchange', { code, verifier: 'x'.repeat(43) })).status).toBe(400)
+    expect((await post('/editor/exchange', { code, verifier: VERIFIER })).status).toBe(400)
+  })
+
   it('mints a code for the editor that is exchanged once for an agent key', async () => {
-    const res = await owner.post('/api/editor/connect', { redirect: 'vscode://doop.doop/auth', state: STATE })
+    const res = await owner.post('/api/editor/connect', {
+      redirect: 'vscode://doop.doop/auth',
+      state: STATE,
+      challenge: CHALLENGE,
+    })
     expect(res.status).toBe(200)
     const { url, editor } = (await res.json()) as { url: string; editor: string }
     expect(editor).toBe('VS Code')
@@ -54,14 +82,14 @@ describe('editor connect', () => {
     const code = link.searchParams.get('code')!
     expect(url).not.toContain('dpk_')
 
-    const exchanged = await post('/editor/exchange', { code })
+    const exchanged = await post('/editor/exchange', { code, verifier: VERIFIER })
     expect(exchanged.status).toBe(200)
     const body = (await exchanged.json()) as { key: string; user: { email: string } }
     expect(body.key).toMatch(/^dpk_/)
     expect(body.user.email).toBe('editor-owner@test.dev')
     key = body.key
 
-    expect((await post('/editor/exchange', { code })).status).toBe(400)
+    expect((await post('/editor/exchange', { code, verifier: VERIFIER })).status).toBe(400)
 
     const keys = (await (await owner.get('/api/agent-keys')).json()) as { name: string }[]
     expect(keys.map((k) => k.name)).toContain('VS Code extension')
@@ -109,6 +137,31 @@ describe('editor connect', () => {
     expect(me.status).toBe(200)
     expect(((await me.json()) as { email: string }).email).toBe('editor-owner@test.dev')
 
+    /* an embed session is confined to canvas actions — never account, key, webhook or admin endpoints */
+    const embedCookie = cookie.split(';')[0]!
+    expect((await fetch(`${server.base}/api/agent-keys`, { headers: { Cookie: embedCookie } })).status).toBe(403)
+    expect(
+      (
+        await fetch(`${server.base}/api/agent-keys`, {
+          method: 'POST',
+          headers: { Cookie: embedCookie, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'escalated' }),
+        })
+      ).status,
+    ).toBe(403)
+    expect((await fetch(`${server.base}/api/webhooks`, { headers: { Cookie: embedCookie } })).status).toBe(403)
+    expect((await fetch(`${server.base}/api/admin/canvases`, { headers: { Cookie: embedCookie } })).status).toBe(403)
+    expect(
+      (
+        await fetch(`${server.base}/api/auth/update-user`, {
+          method: 'POST',
+          headers: { Cookie: embedCookie, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'hijacked' }),
+        })
+      ).status,
+    ).toBe(403)
+    expect((await fetch(`${server.base}/api/auth/get-session`, { headers: { Cookie: embedCookie } })).status).toBe(200)
+
     const again = await embed(ticket, '//evil.test')
     expect(again.headers.get('location')).toBe('/')
     expect(sessionCookie(again)).toBeUndefined()
@@ -136,7 +189,11 @@ describe('editor connect', () => {
 
   it('leaves no key behind for a sign-in nobody finished', async () => {
     const before = ((await (await owner.get('/api/agent-keys')).json()) as unknown[]).length
-    const res = await owner.post('/api/editor/connect', { redirect: 'cursor://doop.doop/auth', state: STATE })
+    const res = await owner.post('/api/editor/connect', {
+      redirect: 'cursor://doop.doop/auth',
+      state: STATE,
+      challenge: CHALLENGE,
+    })
     expect(res.status).toBe(200)
     expect(((await (await owner.get('/api/agent-keys')).json()) as unknown[]).length).toBe(before)
   })

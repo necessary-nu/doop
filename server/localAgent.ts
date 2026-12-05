@@ -160,8 +160,12 @@ export async function handleLocalAgentMcp(req: Request<{ id: string }>, res: Res
   const token = req.headers.authorization?.replace(/^Bearer /, '') ?? ''
   const id = req.params.id ?? ''
   const run = localAgentRuns.authorized(id, token)
-  const canvas = run && (await store.load(run.request.canvasId))
-  if (!run || !canvas || !canEditCanvas(run.userId, canvas) || (await isBanned(run.userId))) {
+  const canExecute = async () => {
+    if (!run) return false
+    const canvas = await store.load(run.request.canvasId)
+    return !!canvas && canEditCanvas(run.userId, canvas) && !(await isBanned(run.userId))
+  }
+  if (!run || !(await canExecute())) {
     res.status(403).json({ error: 'Local run unavailable' })
     return
   }
@@ -178,7 +182,7 @@ export async function handleLocalAgentMcp(req: Request<{ id: string }>, res: Res
     })),
   }))
   server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
-    const result = await localAgentRuns.execute(id, token, params.name, params.arguments ?? {})
+    const result = await localAgentRuns.execute(id, token, params.name, params.arguments ?? {}, canExecute)
     const content: ContentBlock[] = []
     if (typeof result.content === 'string') content.push({ type: 'text', text: result.content })
     else

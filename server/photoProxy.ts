@@ -1,6 +1,7 @@
 import type { Request, Response } from 'express'
 import { env } from './env.ts'
 import { hostedCopies, sendCopy } from './hostedCopies.ts'
+import { rateLimiter } from './rateLimit.ts'
 
 /**
  * Stock photos from search_images, served from Doop: /photos/pexels/<id>.<jpeg|png> (the provider in the
@@ -77,11 +78,18 @@ export function hostedPhoto(src: URL): Promise<Buffer | null> | undefined {
   return upstream ? photos.get(upstream).then((copy) => copy?.body ?? null) : Promise.resolve(null)
 }
 
+const photoMisses = rateLimiter({ limit: 60, windowMs: 60_000 })
+
 export async function servePhoto(req: Request, res: Response) {
   const upstream = upstreamFor((req.params as { file: string }).file, req.query)
   if (!upstream) return res.status(404).end()
+  const key = req.ip ?? 'unknown'
   /* a Pexels photo id never changes its picture */
-  await sendCopy(res, photos.get(upstream), 'public, max-age=31536000, immutable')
+  await sendCopy(
+    res,
+    photos.get(upstream, { allowMiss: () => photoMisses.take(key) }),
+    'public, max-age=31536000, immutable',
+  )
 }
 
 const HOTLINK = /https:\/\/images\.pexels\.com\/photos\/\d+\/pexels-photo-\d+\.(?:jpeg|jpg|png)(?:\?[^"'\s)<>]*)?/g

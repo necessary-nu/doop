@@ -11,9 +11,18 @@ const mocks = vi.hoisted(() => ({
   lookup: vi.fn(async (_host: string, _opts: unknown) => [{ address: '93.184.216.34', family: 4 }]),
   fetch: vi.fn(),
   access: vi.fn((_userId: string, _canvas: unknown) => true),
+  banned: vi.fn(async (_userId: string) => false),
   dbError: null as Error | null,
 }))
 vi.mock('node:dns/promises', () => ({ lookup: mocks.lookup }))
+vi.mock('../server/auth.ts', () => ({ isBanned: mocks.banned }))
+vi.mock('../server/publicUrl.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../server/publicUrl.ts')>()
+  return {
+    ...actual,
+    fetchResolvedPublicUrl: (resolved: { url: URL }, init: RequestInit) => mocks.fetch(resolved.url.href, init),
+  }
+})
 vi.mock('../server/db/index.ts', () => {
   const chain: unknown = new Proxy(() => {}, {
     get: (_t, prop) =>

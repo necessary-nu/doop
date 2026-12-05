@@ -44,6 +44,14 @@ export function notifyUsers(userIds: Iterable<string>, event: UserEvent): void {
   for (const id of new Set(userIds)) for (const res of streams.get(id) ?? []) res.write(line)
 }
 
+/** Terminate every open SSE stream for a user (on ban or account deletion). */
+export function disconnectUser(userId: string): void {
+  const set = streams.get(userId)
+  if (!set) return
+  for (const res of [...set]) res.end()
+  streams.delete(userId)
+}
+
 /** Test seam: open streams for a user. */
 export function streamCount(userId: string): number {
   return streams.get(userId)?.size ?? 0

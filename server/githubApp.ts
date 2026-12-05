@@ -298,30 +298,45 @@ export function verifyInstallState(state: string): { canvasId: string; userId: s
  *  In memory, like the installation token cache: a restart turns an open
  *  picker into "handoff expired — connect again", which is the safe way
  *  round. Pruned whenever a pass is issued. */
-const passGrants = new Map<string, { canvasId: string; grants: InstallationGrant[]; expiresAt: number }>()
+const passGrants = new Map<
+  string,
+  { canvasId: string; userId: string; grants: InstallationGrant[]; expiresAt: number }
+>()
 
 /** Issued by the setup callback after GitHub redirects back; the client
  *  echoes it to list the grants' repos and bind one to the canvas. The pass
- *  itself carries only the canvas and a nonce — a grant can hold hundreds of
- *  repo names, which no query string should. */
-export function issueInstallPass(canvasId: string, grants: InstallationGrant[], now = Date.now()): string {
+ *  itself carries only the canvas, user and a nonce — a grant can hold
+ *  hundreds of repo names, which no query string should. */
+export function issueInstallPass(
+  canvasId: string,
+  userId: string,
+  grants: InstallationGrant[],
+  now = Date.now(),
+): string {
   const kept = grants.slice(0, MAX_PASS_INSTALLATIONS)
-  if (!kept.length || /[.]/.test(canvasId) || !kept.every((g) => /^\d+$/.test(g.installationId)))
+  if (!kept.length || !userId || /[.]/.test(canvasId + userId) || !kept.every((g) => /^\d+$/.test(g.installationId)))
     throw new Error('invalid id')
   for (const [nonce, entry] of passGrants) if (entry.expiresAt < now) passGrants.delete(nonce)
   const nonce = randomBytes(16).toString('base64url')
   const expiresAt = now + STATE_TTL_MS
-  passGrants.set(nonce, { canvasId, grants: kept, expiresAt })
-  return pack('gh-pass', [canvasId, nonce], expiresAt)
+  passGrants.set(nonce, { canvasId, userId, grants: kept, expiresAt })
+  return pack('gh-pass', [canvasId, userId, nonce], expiresAt)
 }
 
 /** The grants a pass stands for, or undefined when it is forged, expired,
- *  for another canvas, or issued before the server last started. */
-export function redeemInstallPass(pass: string, canvasId: string): InstallationGrant[] | undefined {
-  const fields = unpack('gh-pass', pass, 2)
-  if (!fields || fields[0] !== canvasId) return undefined
-  const entry = passGrants.get(fields[1]!)
-  if (!entry || entry.canvasId !== canvasId || entry.expiresAt < Date.now()) return undefined
+ *  for another canvas or user, or issued before the server last started. */
+export function redeemInstallPass(
+  pass: string,
+  canvasId: string,
+  userId: string,
+  options: { consume?: boolean } = {},
+): InstallationGrant[] | undefined {
+  const fields = unpack('gh-pass', pass, 3)
+  if (!fields || fields[0] !== canvasId || fields[1] !== userId) return undefined
+  const nonce = fields[2]!
+  const entry = passGrants.get(nonce)
+  if (!entry || entry.canvasId !== canvasId || entry.userId !== userId || entry.expiresAt < Date.now()) return undefined
+  if (options.consume) passGrants.delete(nonce)
   return entry.grants
 }
 
@@ -352,14 +367,16 @@ export function installUrl(state: string): string {
  *  This second signed token carries the canvas + installation through an
  *  explicit OAuth authorize round-trip that exists purely to produce that
  *  code; the callback then verifies ownership exactly like a fresh install. */
-export function signOauthState(canvasId: string, installationId: string, now = Date.now()): string {
-  if (/[.]/.test(canvasId + installationId)) throw new Error('invalid id')
-  return pack('gh-oauth', [canvasId, installationId], now + STATE_TTL_MS)
+export function signOauthState(canvasId: string, installationId: string, userId: string, now = Date.now()): string {
+  if (!userId || /[.]/.test(canvasId + installationId + userId)) throw new Error('invalid id')
+  return pack('gh-oauth', [canvasId, installationId, userId], now + STATE_TTL_MS)
 }
 
-export function verifyOauthState(state: string): { canvasId: string; installationId: string } | undefined {
-  const fields = unpack('gh-oauth', state, 2)
-  return fields ? { canvasId: fields[0]!, installationId: fields[1]! } : undefined
+export function verifyOauthState(
+  state: string,
+): { canvasId: string; installationId: string; userId: string } | undefined {
+  const fields = unpack('gh-oauth', state, 3)
+  return fields ? { canvasId: fields[0]!, installationId: fields[1]!, userId: fields[2]! } : undefined
 }
 
 /** GitHub's authorize screen, returning to the setup callback — instant for

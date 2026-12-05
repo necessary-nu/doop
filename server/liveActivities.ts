@@ -5,6 +5,7 @@ import { db } from './db/index.ts'
 import { liveActivities, liveActivityStarters } from './db/schema.ts'
 import { store } from './store.ts'
 import { hasDurableCanvasAccess } from './access.ts'
+import { isBanned } from './auth.ts'
 import { getTasks } from './actions.ts'
 import { agentActivityState } from '../shared/agentActivity.ts'
 import { apnsConfigured, sendLiveActivityPush } from './apns.ts'
@@ -154,7 +155,7 @@ export async function deliverLiveActivities(send = sendLiveActivityPush) {
     const rows = await db.select().from(liveActivities)
     await forEachBounded(rows, DELIVERY_CONCURRENCY, deadline, async (row) => {
       const canvas = store.getCanvas(row.canvasId)
-      const permitted = canvas && hasDurableCanvasAccess(row.userId, canvas)
+      const permitted = !!canvas && hasDurableCanvasAccess(row.userId, canvas) && !(await isBanned(row.userId))
       const state = permitted ? agentActivityState(canvas.name, getTasks(canvas.id)) : null
       const ended = !state || (state.phase !== 'working' && state.phase !== 'queued')
       // Revocations send no private canvas/task content; then discard the token.
@@ -221,6 +222,7 @@ async function startLiveActivities(send: typeof sendLiveActivityPush, deadline: 
   const canvases = store.allCanvases()
   const now = Math.floor(Date.now() / 1000)
   await forEachBounded(starters, DELIVERY_CONCURRENCY, deadline, async (device) => {
+    if (await isBanned(device.userId)) return
     for (const canvas of canvases) {
       if (!hasDurableCanvasAccess(device.userId, canvas)) continue
       const state = agentActivityState(canvas.name, getTasks(canvas.id))

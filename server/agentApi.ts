@@ -191,7 +191,11 @@ export function mountAgentApi(app: express.Express): void {
       handler: (req: IdRequest, res: express.Response) => unknown,
     ): express.RequestHandler<{ id: string }> =>
     (req, res, next) => {
-      withArgsCanvases(target(req), () => handler(req, res), name)
+      const canRead = (canvasId: string) => {
+        const canvas = store.getCanvas(canvasId)
+        return !!canvas && roleAllows(canvasRole(agentOf(res).userId, canvas), 'view')
+      }
+      withArgsCanvases(target(req), () => handler(req, res), name, canRead)
         .then((reply) => {
           if (typeof reply === 'function') (reply as Reply)()
         })
